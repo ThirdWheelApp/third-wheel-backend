@@ -439,7 +439,7 @@ async def run_joint(base: str, secret: str, sim: Simulator, scn: Dict[str, Any])
             sent_at = await conns[speaker].send(text)
             sends.append({"t": sent_at, "speaker": me, "text": text})
             last_speaker = speaker
-            reply = await conns[0].wait_reply_after(sent_at, timeout=60)
+            reply = await conns[0].wait_reply_after(sent_at, timeout=30)
             if reply is None:
                 passes += 1
                 result["turns"].append({"turn": turn, "passed": True})

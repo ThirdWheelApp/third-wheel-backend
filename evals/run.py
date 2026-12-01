@@ -100,10 +100,24 @@ async def main():
     parser.add_argument("--out", default=str(ROOT / "evals" / "results"))
     parser.add_argument("--env", default=str(ROOT / ".env"), help="env file with ANTHROPIC_API_KEY and SUPABASE_JWT_SECRET")
     parser.add_argument("--no-judge", action="store_true")
+    parser.add_argument(
+        "--sim-provider", choices=["anthropic", "openai_compatible"], default="anthropic",
+        help="who plays the simulated clients and the judge (openai_compatible reads OPENAI_COMPAT_* from the environment)",
+    )
     args = parser.parse_args()
 
     env = dotenv_values(args.env)
-    client = AsyncAnthropic(api_key=env["ANTHROPIC_API_KEY"], max_retries=3, timeout=300)
+    if args.sim_provider == "openai_compatible":
+        import os
+
+        from evals.compat_client import CompatClient
+
+        client = CompatClient(
+            os.environ["OPENAI_COMPAT_BASE_URL"], os.environ["OPENAI_COMPAT_API_KEY"],
+            os.environ.get("OPENAI_COMPAT_MODEL", "qwen3.6:35b-a3b-bf16"),
+        )
+    else:
+        client = AsyncAnthropic(api_key=env["ANTHROPIC_API_KEY"], max_retries=3, timeout=300)
     secret = env["SUPABASE_JWT_SECRET"]
     sim = harness.Simulator(client)
     only = {s for s in args.only.split(",") if s}

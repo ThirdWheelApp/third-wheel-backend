@@ -218,7 +218,7 @@ async def _compat_complete(
             timeout=timeout, max_retries=max_retries, schema=schema,
         )
     except Exception as exc:  # noqa: BLE001 - transport, HTTP and config errors
-        logger.warning("llm_call_failed purpose=%s provider=openai_compatible error=%s", purpose, type(exc).__name__)
+        logger.warning("llm_call_failed purpose=%s provider=openai_compatible error=%s", purpose, str(exc)[:120])
         raise LLMError(f"{purpose} failed: {type(exc).__name__}") from exc
     result = LLMResult(
         text=out["text"], model=settings.OPENAI_COMPAT_MODEL, purpose=purpose,

@@ -248,7 +248,14 @@ async def assess_risk(
         return keyword
 
     payload = None
-    for model, timeout in ((settings.safety_model, 8.0), (settings.utility_model, 12.0)):
+    if (settings.LLM_PROVIDER or "").lower().startswith("openai"):
+        # One self-hosted model shares the machine with the reply being written:
+        # give it time rather than silently falling back to keywords. If it is
+        # slower than the reply hold, the late-detection path still acts on it.
+        attempts = ((settings.safety_model, 30.0),)
+    else:
+        attempts = ((settings.safety_model, 8.0), (settings.utility_model, 12.0))
+    for model, timeout in attempts:
         try:
             payload = await _classify(model, transcript_text, latest_text, timeout)
             break

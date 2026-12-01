@@ -678,7 +678,10 @@ class SessionRuntime:
         background; `on_late(risk)` then acts if it finds risk.
         """
         try:
-            return await asyncio.wait_for(asyncio.shield(risk_task), timeout=settings.SAFETY_HOLD_TIMEOUT_SECONDS)
+            hold = settings.SAFETY_HOLD_TIMEOUT_SECONDS
+            if (settings.LLM_PROVIDER or "").lower().startswith("openai"):
+                hold = max(hold, 12.0)  # self-hosted classifier shares the GPU with the reply
+            return await asyncio.wait_for(asyncio.shield(risk_task), timeout=hold)
         except asyncio.TimeoutError:
             fallback = keyword_screen(transcript.format_lines(pending))
             if on_late and not fallback.categories:

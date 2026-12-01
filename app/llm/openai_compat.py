@@ -178,7 +178,7 @@ async def _post_with_retries(body: Dict[str, Any], *, timeout: float, max_retrie
             last = exc
         if attempt < max_retries:
             await asyncio.sleep(min(4.0, 0.6 * (2 ** attempt)) + random.random() * 0.3)
-    raise ProviderError(f"request failed: {type(last).__name__ if last else 'unknown'}: {last}")
+    raise ProviderError(f"request failed: {type(last).__name__ if last else 'unknown'}")
 
 
 async def complete(
