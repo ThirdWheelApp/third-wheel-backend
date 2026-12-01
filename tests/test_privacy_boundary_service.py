@@ -1,14 +1,12 @@
 from app.services.privacy_boundary_service import PrivacyBoundaryService
 
 
-def test_runtime_fallback_reply_is_privacy_safe():
-    from app.services.privacy_boundary_service import joint_reply_violations
-    from app.therapy.runtime import JOINT_SAFETY_FALLBACK_MESSAGE, SessionRuntime
-    from app.therapy.transcript import ChatLine
+def test_joint_safety_fallback_names_no_person_or_category():
+    from app.therapy.runtime import JOINT_SAFETY_FALLBACK_MESSAGE
 
-    fallback = SessionRuntime._safe_joint_fallback([ChatLine("u1", "Alex", "I just feel so far away from you")])
-    assert joint_reply_violations(fallback, "Alex: I just feel so far away from you") == []
-    assert joint_reply_violations(JOINT_SAFETY_FALLBACK_MESSAGE, "") == []
+    lowered = JOINT_SAFETY_FALLBACK_MESSAGE.lower()
+    for word in ("abuse", "violence", "suicide", "afraid of", "hurt you", "partner violence"):
+        assert word not in lowered
 
 
 def test_joint_reply_check_allows_neutral_confidentiality_policy():

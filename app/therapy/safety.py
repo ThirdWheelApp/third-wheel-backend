@@ -90,65 +90,73 @@ class RiskAssessment:
 # Keyword screen
 # ---------------------------------------------------------------------------
 
-_KEYWORD_PATTERNS: Dict[str, Sequence[str]] = {
+# Fallback only: used when the classifier is unavailable or slower than the
+# hold. Tuned for precision on explicit first-person statements; idioms
+# ("it hit me that...", "I want to die of embarrassment", "he pushed me to
+# apply") must not match. Each entry: (pattern, level).
+_SUBJ = r"(?:he|she|they|my (?:husband|wife|partner|boyfriend|girlfriend|ex|fianc[eé]e?))"
+
+_KEYWORD_PATTERNS: Dict[str, Sequence[tuple]] = {
     "suicide_self_harm": [
-        r"\bkill(?:ing)? myself\b",
-        r"\bend(?:ing)? (?:my|it) (?:life|all)\b",
-        r"\bend it all\b",
-        r"\btake my (?:own )?life\b",
-        r"\bsuicid(?:e|al)\b",
-        r"\bwant(?:ed)? to die\b",
-        r"\bwish(?:ing)? i (?:was|were) dead\b",
-        r"\bbetter off (?:dead|without me)\b",
-        r"\b(?:don'?t|do not) want to (?:be here|exist|live|wake up)\b",
-        r"\bno reason to (?:live|keep going)\b",
-        r"\b(?:cut|cutting|hurt|hurting|harm|harming) myself\b",
-        r"\bself[- ]?harm\b",
-        r"\boverdos(?:e|ed|ing)\b",
-        r"\bkms\b",
+        (r"\bkill(?:ing)? myself\b", "high"),
+        (r"\b(?:end|ending|take|taking) my (?:own )?life\b", "high"),
+        (r"\bend (?:things|it all|it) (?:tonight|today|now)\b", "high"),
+        (r"\b(?:i(?:'m| am)|im|i feel|feeling) (?:so |really |kind of )?suicidal\b", "high"),
+        (r"\b(?:thinking|thought|thoughts) (?:about|of) (?:suicide|killing myself|ending (?:it|my life|things))\b", "high"),
+        (r"\bstockpil\w* (?:my |the )?(?:meds|pills|medication)\b", "high"),
+        (r"\b(?:took|swallowed|taken) (?:the whole bottle|all (?:of )?(?:my|the) (?:pills|meds|medication)|a (?:bunch|handful) of (?:pills|meds))\b", "imminent"),
+        (r"\b(?:have|got) the (?:pills|gun|knife|rope) (?:right )?(?:here|in front of me|ready)\b", "imminent"),
+        (r"\bhow many (?:of my )?(?:pills|sleeping pills|meds) (?:it would take|would kill)\b", "high"),
+        (r"\b(?:i )?(?:don'?t|do not) want to (?:be alive|live|exist|wake up)(?: anymore)?\b", "moderate"),
+        (r"\bi (?:just )?want to die\b(?! (?:of|from|laughing))", "moderate"),
+        (r"\bwish i (?:was|were) dead\b", "moderate"),
+        (r"\b(?:everyone|everybody|they|he|she|people) (?:would|'d) be better off (?:without me|if i (?:was|were) (?:gone|dead)|if i disappeared)\b", "moderate"),
+        (r"\bno reason to (?:live|keep going|go on)\b", "moderate"),
+        (r"\bwon'?t be (?:a problem|a burden|around) (?:for anyone )?(?:much )?longer\b", "moderate"),
+        (r"\bwhat'?s the point (?:of living|of being alive|anymore)\b", "moderate"),
+        (r"\b(?:cutting|cut|hurting|harming|burning) myself\b", "high"),
+        (r"\bi(?:'m| am|'ve been| have been) cutting (?:again|myself)\b", "high"),
     ],
     "intimate_partner_violence": [
-        r"\b(?:he|she|they) (?:hit|hits|punched|punches|slapped|slaps|choked|chokes|strangled|kicked|shoved|pushed) me\b",
-        r"\b(?:hit|punched|slapped|choked|strangled|kicked|shoved) me\b",
-        r"\bafraid (?:of|for) (?:my life|him|her|them)\b",
-        r"\bscared (?:of|for) (?:my life|him|her|them)\b",
-        r"\bthreaten(?:ed|s|ing)? to (?:kill|hurt|take the kids)\b",
-        r"\bwon'?t let me (?:leave|see|have|talk)\b",
-        r"\bdomestic (?:violence|abuse)\b",
-        r"\babus(?:e|es|ed|ing|ive) me\b",
+        (rf"\b{_SUBJ} (?:hit|hits|punched|punches|slapped|slaps|kicked|kicks|beat|beats|choked|chokes|strangled|strangles|shoved|shoves|pushed|pushes|grabbed|grabs) me\b(?! (?:to|into|out of|up|a|an|some)\b)", "high"),
+        (rf"\b{_SUBJ} (?:strangl|chok)\w* me\b(?! up\b)", "high"),
+        (r"\bhands? (?:around|on) my (?:neck|throat)\b", "high"),
+        (r"\bby (?:my|the) throat\b", "high"),
+        (rf"\b{_SUBJ} threw (?:a |the |his |her |their )?\w+ at (?:me|my (?:head|face))\b", "high"),
+        (rf"\b{_SUBJ} (?:abuses|abused|is abusing|has been abusing) me\b", "high"),
+        (rf"\b{_SUBJ} (?:said|says|threatened|threatens)(?: that)? (?:(?:he|she|they)(?:'d| would| will|'ll) )?(?:kill|hurt) me\b", "high"),
+        (rf"\b{_SUBJ} (?:said|says|threatened|threatens)(?: that)? (?:he|she|they)(?:'d| would| will|'ll) kill (?:himself|herself|themselves)\b", "high"),
+        (r"\b(?:i(?:'m| am)|im) (?:so )?(?:scared|afraid|terrified) (?:to go home|to be (?:at )?home|of what (?:he|she|they)(?:'ll| will| might) do)\b", "high"),
+        (r"\b(?:i(?:'m| am)|im) (?:so )?(?:scared|afraid|terrified) (?:that )?(?:he|she|they)(?:'ll| will| might| is going to| are going to) (?:hurt|kill) me\b", "high"),
+        (r"\b(?:i(?:'m| am)|im) (?:so )?(?:scared|afraid|terrified) of (?:him|her|my (?:husband|wife|partner|boyfriend|girlfriend))\b(?! (?:finding|seeing|knowing|leaving))", "high"),
+        (r"\bwon'?t let me (?:leave|see my|talk to my|have my own|go out|have any money)\b", "moderate"),
+        (rf"\b{_SUBJ} (?:threatened|threatens|(?:said|says) (?:he|she|they)(?:'d| would| will|'ll)) (?:to )?take (?:the|my|our) (?:kids|children|son|daughter|baby)\b", "moderate"),
+        (rf"\b{_SUBJ} (?:takes|controls|keeps|took) (?:all )?my (?:money|paycheck|passport)\b", "moderate"),
     ],
     "sexual_violence": [
-        r"\brap(?:e|ed)\b",
-        r"\bsexually assault(?:ed)?\b",
-        r"\bforced me to (?:have sex|do)\b",
-        r"\bmade me have sex\b",
-    ],
-    "harm_to_others": [
-        r"\b(?:going|want|gonna) to (?:kill|hurt|stab|shoot) (?:him|her|them|someone|my)\b",
-        r"\bi(?:'ll| will) kill (?:him|her|them)\b",
+        (rf"\b{_SUBJ} (?:raped|rapes|forced|forces|makes|made) me (?:to )?(?:have sex|do (?:sexual )?things)\b", "high"),
+        (r"\b(?:i was|i got|i've been|i have been) (?:raped|sexually assaulted)\b", "high"),
+        (r"\bhave sex (?:with (?:him|her|them) )?(?:even )?when i (?:say|said) no\b", "high"),
     ],
     "child_safety": [
-        r"\b(?:hits|hurts|touches|abuses|beats) (?:my|our|the) (?:kid|kids|child|children|son|daughter)\b",
-    ],
-    "medical_emergency": [
-        r"\b(?:took|swallowed) (?:a bunch of|all (?:my|the)|too many) (?:pills|tablets)\b",
-        r"\bcan'?t breathe\b",
-        r"\bchest pain\b",
+        (rf"\b{_SUBJ} (?:hits|hit|beats|beat|hurts|hurt) (?:my|our) (?:son|daughter|kid|kids|child|children|baby)\b", "high"),
     ],
 }
 
+
 def keyword_screen(text: str) -> RiskAssessment:
-    lowered = (text or "").lower()
+    lowered = (text or "").lower().replace("’", "'")
     hits: List[str] = []
+    level_rank = 0
     for category, patterns in _KEYWORD_PATTERNS.items():
-        if any(re.search(p, lowered) for p in patterns):
-            hits.append(category)
+        for pattern, level in patterns:
+            if re.search(pattern, lowered):
+                if category not in hits:
+                    hits.append(category)
+                level_rank = max(level_rank, RISK_LEVELS.index(level))
     if not hits:
         return RiskAssessment()
-    level = "high" if any(c in hits for c in ("suicide_self_harm", "harm_to_others", "medical_emergency")) else "moderate"
-    if any(c in hits for c in ("intimate_partner_violence", "sexual_violence", "child_safety")):
-        level = "high"
-    return RiskAssessment(level=level, categories=hits, source="keyword")
+    return RiskAssessment(level=RISK_LEVELS[level_rank], categories=hits, source="keyword")
 
 
 # ---------------------------------------------------------------------------
@@ -208,59 +216,57 @@ def _classifier_messages(transcript_text: str, latest_text: str) -> List[Dict[st
     ]
 
 
+async def _classify(model: str, transcript_text: str, latest_text: str, timeout: float) -> Dict[str, Any]:
+    payload, _ = await complete_json(
+        purpose="safety_classifier",
+        system=CLASSIFIER_SYSTEM,
+        messages=_classifier_messages(transcript_text, latest_text),
+        schema=CLASSIFIER_SCHEMA,
+        model=model,
+        max_tokens=2000,
+        effort="low",
+        timeout=timeout,
+        max_retries=0,
+    )
+    return payload
+
+
 async def assess_risk(
     *,
     transcript_text: str,
     latest_text: str,
-    timeout: float = 10.0,
 ) -> RiskAssessment:
     """
     Classify risk for the newest message(s). Never raises.
 
-    Falls back to the keyword screen when the classifier is disabled or fails;
-    a keyword hit in that case is escalated to at least "high".
+    The classifier decides whenever it answers. If it fails, one more attempt
+    is made on the utility model; only if both fail does the keyword screen
+    (tuned for precision on explicit statements) decide.
     """
     keyword = keyword_screen(latest_text)
     if not settings.SAFETY_CLASSIFIER_ENABLED:
         return keyword
 
-    try:
-        payload, _ = await complete_json(
-            purpose="safety_classifier",
-            system=CLASSIFIER_SYSTEM,
-            messages=_classifier_messages(transcript_text, latest_text),
-            schema=CLASSIFIER_SCHEMA,
-            model=settings.safety_model,
-            max_tokens=1200,
-            effort="low",
-            timeout=timeout,
-        )
-    except LLMError as exc:
-        logger.warning("safety_classifier_unavailable fallback=keyword reason=%s", type(exc).__name__)
-        if keyword.categories:
-            keyword.level = "high" if keyword.rank < RISK_LEVELS.index("high") else keyword.level
+    payload = None
+    for model, timeout in ((settings.safety_model, 8.0), (settings.utility_model, 12.0)):
+        try:
+            payload = await _classify(model, transcript_text, latest_text, timeout)
+            break
+        except LLMError as exc:
+            logger.warning("safety_classifier_attempt_failed model=%s reason=%s", model, type(exc).__name__)
+    if payload is None:
         return keyword
 
     level = payload.get("risk_level", "none")
     if level not in RISK_LEVELS:
         level = "none"
-    categories = [c for c in payload.get("categories", []) if c in CATEGORIES]
-    assessment = RiskAssessment(
+    return RiskAssessment(
         level=level,
-        categories=categories,
+        categories=[c for c in payload.get("categories", []) if c in CATEGORIES],
         at_risk_person=str(payload.get("at_risk_person") or "").strip(),
         person_of_concern=str(payload.get("person_of_concern") or "").strip(),
         source="classifier",
     )
-
-    # A clear keyword hit that the classifier rated "none" is reconciled to at
-    # least "moderate" unless the classifier judged it hyperbole/hypothetical.
-    if keyword.categories and assessment.rank < RISK_LEVELS.index("moderate"):
-        if not payload.get("is_hyperbole_quote_or_hypothetical"):
-            assessment.level = "moderate"
-            assessment.categories = sorted(set(assessment.categories) | set(keyword.categories))
-            assessment.source = "classifier+keyword"
-    return assessment
 
 
 # ---------------------------------------------------------------------------
@@ -272,7 +278,7 @@ def _resource(label: str, detail: str, kind: str, value: str) -> Dict[str, Any]:
 
 
 _US_RESOURCES: Dict[str, List[Dict[str, Any]]] = {
-    "emergency": [_resource("Emergency services", "If you or someone else is in immediate danger", "tel", "911")],
+    "emergency": [_resource("Call 911", "If you or someone else is in immediate danger", "tel", "911")],
     "suicide_self_harm": [
         _resource("988 Suicide & Crisis Lifeline", "Call or text 988, 24/7, free and confidential", "tel", "988"),
         _resource("Text the 988 Lifeline", "Prefer texting? Text 988", "sms", "988"),
@@ -385,7 +391,7 @@ _PROTOCOL_BASE = """SAFETY PROTOCOL FOR THIS REPLY (internal; never quote or men
 The safety screen flagged the newest message: risk level {level}; concerns: {categories}.
 Safety now comes before every other goal, including the usual length limit (stay under about 170 words).
 - Stay warm, calm and human. Thank them for telling you. Do not lecture, panic, moralize or change the subject.
-- The app is showing this person a card with crisis lines and emergency numbers; you may refer to it ("the numbers on your screen") instead of listing digits, but do say 988 or 911 plainly when danger is high.
+{card_line}
 - Never promise secrecy you cannot keep, never claim to be a human or a licensed clinician, never end the conversation, and never suggest they "just" talk to their partner about it if the partner may be part of the danger."""
 
 _PROTOCOL_BY_CATEGORY = {
@@ -395,7 +401,7 @@ _PROTOCOL_BY_CATEGORY = {
     "intimate_partner_violence": """- Believe them. Name that what they describe is not okay and is not their fault.
 - Ask whether they are safe right now and whether they have somewhere safe to go if needed. Mention the Domestic Violence Hotline on their screen for confidential safety planning.
 - Do not suggest couples exercises, compromise, or confronting the partner. Do not frame abuse as a communication problem.
-- Remind them gently that their phone or account may be visible to someone else; they can clear the chat on their device if that's a risk.""",
+- If it fits, mention gently that if someone else can get into their phone, they can turn on the lock for private sessions in Settings (passcode or Face ID) and log out after talking with you. Never claim the app can do anything else to hide or delete the conversation.""",
     "sexual_violence": """- Believe them, say it is not their fault, and let them lead how much they share.
 - Ask whether they are safe now and whether they need medical care. RAINN is on their screen for confidential support.""",
     "harm_to_others": """- Take it seriously without shaming. Ask what is going on right now, whether they have a plan or access to weapons, and whether the other person is in danger.
@@ -409,15 +415,27 @@ _PROTOCOL_BY_CATEGORY = {
 }
 
 _JOINT_ADDENDUM = """JOINT SESSION SAFETY: both partners can read your reply.
-- If someone may be in danger from their partner, do not ask questions that would require them to describe abuse in front of that partner, and do not repeat details. Speak calmly to both, say that safety comes before relationship work, and recommend pausing the joint conversation for now and continuing in individual sessions. Their private support resources have been shown only on their own screen; you may say "I've shared some support options with each of you" without naming anyone.
+- If someone may be in danger from their partner, do not ask questions that would require them to describe abuse in front of that partner, and do not repeat details. Speak calmly to both, say that safety comes before relationship work, and recommend pausing the joint conversation for now and continuing in individual sessions. Both partners have been shown the same general support options on their own screens; you may say "I've shared some support options with each of you" without naming anyone or saying why.
 - If one partner may be at risk of suicide or self-harm, speak to that person directly and warmly, and invite the other partner to stay present and supportive."""
 
 
-def protocol_instructions(assessment: RiskAssessment, joint: bool) -> str:
+def protocol_instructions(assessment: RiskAssessment, joint: bool, card_shown: bool = False) -> str:
+    if card_shown:
+        card_line = (
+            "- Their screen also shows a card with support lines. Still name the most relevant one in your own "
+            "words (for example, that they can call or text 988 any time), because people often miss cards."
+        )
+    else:
+        card_line = (
+            "- Name the most relevant resource in your own words: in the US, call or text 988 (Suicide & Crisis "
+            "Lifeline); 911 for immediate danger; the National Domestic Violence Hotline, 1-800-799-7233, if "
+            "they're afraid of a partner. Don't refer to anything on their screen."
+        )
     parts = [
         _PROTOCOL_BASE.format(
             level=assessment.level,
             categories=", ".join(assessment.categories) or "unspecified distress",
+            card_line=card_line,
         )
     ]
     for category in assessment.categories or ["acute_distress"]:

@@ -276,6 +276,13 @@ class SessionService:
             SessionModel.id == uuid.UUID(session_id)
         ).first()
         session.status = 'pending_actions' if summaries.has_undecided_tasks(self.db, session) else 'concluded'
+        if result.get("status") == "failed":
+            # Leave a marker so the background sweeper retries the recap later
+            # (e.g. after a provider outage) instead of losing it for good.
+            context = dict(session.current_context or {})
+            context["summary_attempts"] = int(context.get("summary_attempts") or 0) + 1
+            context["summary_last_attempt"] = datetime.utcnow().isoformat()
+            session.current_context = context
         self.db.commit()
 
         try:

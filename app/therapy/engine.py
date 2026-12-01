@@ -62,6 +62,8 @@ def build_private_request(
     risk: Optional[RiskAssessment] = None,
     opener: bool = False,
     nudge: Optional[str] = None,
+    extra_note: Optional[str] = None,
+    card_shown: bool = False,
 ) -> ReplyRequest:
     ctx = memory.load_private_context(db, session, user_id)
     lines = load_lines(db, session.id)
@@ -76,7 +78,12 @@ def build_private_request(
             else:
                 messages.append({"role": "user", "content": nudge})
         purpose = "crisis_reply" if risk and risk.needs_protocol else "private_reply"
-    extra = protocol_instructions(risk, joint=False) if risk and risk.needs_protocol else None
+    extras = []
+    if risk and risk.needs_protocol:
+        extras.append(protocol_instructions(risk, joint=False, card_shown=card_shown))
+    if extra_note:
+        extras.append(extra_note)
+    extra = "\n\n".join(extras) if extras else None
     return ReplyRequest(
         system=_system_blocks(prompts.PRIVATE_SYSTEM_PROMPT, memory.render_private_context(ctx), extra),
         messages=messages,
@@ -94,20 +101,30 @@ def build_joint_request(
     opener: bool = False,
     include_guidance: bool = True,
     correction: Optional[str] = None,
+    connected_ids: Optional[set] = None,
+    nudge: Optional[str] = None,
 ) -> ReplyRequest:
     ctx = memory.load_joint_context(db, session)
     if not include_guidance:
-        ctx.guidance_text = ""
+        ctx.pacing_gentle = False
     lines = load_lines(db, session.id)
     if opener:
         messages = [{"role": "user", "content": prompts.JOINT_OPENER_INSTRUCTION}]
         purpose = "joint_opener"
     else:
         messages = transcript.joint_turns(lines, ctx.partner_names)
+        if nudge:
+            if messages and messages[-1]["role"] == "user":
+                messages[-1] = {"role": "user", "content": f"{messages[-1]['content']}\n\n{nudge}"}
+            else:
+                messages.append({"role": "user", "content": nudge})
         purpose = "crisis_reply" if risk and risk.needs_protocol else "joint_reply"
     extras = []
+    note = room_note(ctx, lines, connected_ids)
+    if note and not opener:
+        extras.append(note)
     if risk and risk.needs_protocol:
-        extras.append(protocol_instructions(risk, joint=True))
+        extras.append(protocol_instructions(risk, joint=True, card_shown=True))
     if correction:
         extras.append(correction)
     return ReplyRequest(
@@ -123,15 +140,54 @@ def build_joint_request(
     )
 
 
+PRIVATE_SAFETY_FOLLOWUP_NOTE = (
+    "SAFETY FOLLOW-UP (internal; never quote or mention this note). In a recent joint session, something "
+    "suggested this person may not feel safe with their partner. Their screen is showing confidential support "
+    "resources. Early in this conversation, gently and privately check how they are doing and whether they feel "
+    "safe at home, without quoting the joint session, without pressure, and without framing it as a "
+    "communication problem. If they say they're fine, accept that warmly and let them lead."
+)
+
+def room_note(
+    ctx: memory.JointContext,
+    lines: List[transcript.ChatLine],
+    connected_ids: Optional[set],
+) -> Optional[str]:
+    """Per-turn facts about the room: who is connected and airtime balance."""
+    parts: List[str] = []
+    names_by_id = {str(p["id"]): p["name"] for p in ctx.partners}
+    if connected_ids is not None and names_by_id:
+        absent = [name for pid, name in names_by_id.items() if pid not in connected_ids]
+        if absent and len(absent) < len(names_by_id):
+            parts.append(
+                f"{' and '.join(absent)} is not connected right now. Say so if it matters, and don't advance "
+                "shared decisions or agreements until both are back."
+            )
+    recent = [l for l in lines if l.is_human][-12:]
+    words: Dict[str, int] = {}
+    for line in recent:
+        words[line.sender_name] = words.get(line.sender_name, 0) + len(line.content.split())
+    total = sum(words.values())
+    if total >= 60 and len(names_by_id) == 2:
+        for name in names_by_id.values():
+            share = words.get(name, 0) / total
+            if share >= 0.75:
+                others = [n for n in names_by_id.values() if n != name]
+                parts.append(
+                    f"In recent messages {name} has written about {round(share * 100)}% of the words; "
+                    f"make sure {' and '.join(others)} gets real room."
+                )
+    if not parts:
+        return None
+    return "ROOM NOTE (internal; don't quote it): " + " ".join(parts)
+
+
 LATE_SAFETY_NUDGE = (
     "(No new message from the client. After your last reply, the safety screen flagged their earlier "
     "message. Check in about their safety now, gently and directly, in a short message.)"
 )
 
-JOINT_PRIVACY_CORRECTION = (
-    "CORRECTION FOR THIS REPLY (internal): your previous draft implied knowledge from outside this joint "
-    "conversation or introduced a sensitive topic nobody here has raised. Write a fresh reply that responds "
-    "only to what the partners have said in this session, in their own words. If someone asked what you know "
-    "from individual conversations, say each person's one-on-one conversations stay private and help them ask "
-    "each other directly."
+LATE_SAFETY_NUDGE_JOINT = (
+    "(No new message. After your last reply, the safety screen flagged a recent message. Address safety now "
+    "as instructed, briefly and calmly, without naming who or what was flagged.)"
 )

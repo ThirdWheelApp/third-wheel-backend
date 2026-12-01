@@ -50,6 +50,8 @@ class UserResponse(CamelCaseModel):
     email: str
     name: str
     created_at: datetime
+    # Only filled by GET /api/users/me.
+    has_completed_intake: Optional[bool] = None
 
 
 class InvitePartnerRequest(BaseModel):

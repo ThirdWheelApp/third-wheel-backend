@@ -29,7 +29,6 @@ from app.db.models import (
     UserProfile,
 )
 from app.llm import LLMError, complete_json
-from app.services.privacy_boundary_service import PrivacyBoundaryService
 from app.therapy import engine, prompts, transcript
 from app.utils.logger import get_logger
 
@@ -126,34 +125,28 @@ async def _summarize_private(db: DBSession, session: SessionModel, lines) -> Dic
     else:
         profile_row.data = updated
 
+    # Only a content-free pacing setting may flow from a private session to
+    # joint sessions, and never from a session that touched on safety.
     guidance_saved = False
-    joint_guidance = payload.get("joint_guidance") or {}
-    # Anything touching safety never shapes joint sessions: for someone who
-    # disclosed fear of their partner, even "gentle" joint guidance can become
-    # pressure to disclose in front of that partner.
     safety_flagged = db.query(SafetyEvent.id).filter(SafetyEvent.session_id == session.id).first() is not None
     screen = (previous.get("intake") or {}).get("safety_screen")
-    if safety_flagged or screen in {"sometimes", "yes"}:
-        joint_guidance = {}
-    if in_relationship and joint_guidance.get("applicable") and joint_guidance.get("guidance", "").strip():
-        user_text = "\n".join(line.content for line in lines if line.is_human)
-        sanitized = PrivacyBoundaryService.sanitize_joint_guidance(
-            {"guidance": joint_guidance["guidance"].strip()},
-            source_contexts=[{"data": {"text": user_text}, "subject_user_id": str(user_uuid)}],
-        )
-        if sanitized.get("source") == "model_redacted":
-            db.add(JointGuidanceContext(
-                id=uuid.uuid4(),
-                group_id=session.group_id,
-                subject_user_id=user_uuid,
-                source_session_id=session.id,
-                data={**sanitized, "created_at": datetime.utcnow().isoformat(), "source_session_id": str(session.id)},
-                active=True,
-                created_at=datetime.utcnow(),
-            ))
-            guidance_saved = True
-        else:
-            logger.info("joint_guidance_discarded session=%s reason=privacy_check", session.id)
+    wants_gentle = payload.get("joint_pacing") == "gentle"
+    if in_relationship and wants_gentle and not safety_flagged and screen not in {"sometimes", "yes"}:
+        db.add(JointGuidanceContext(
+            id=uuid.uuid4(),
+            group_id=session.group_id,
+            subject_user_id=user_uuid,
+            source_session_id=session.id,
+            data={
+                "pacing": "gentle",
+                "source": "pacing_setting",
+                "created_at": datetime.utcnow().isoformat(),
+                "source_session_id": str(session.id),
+            },
+            active=True,
+            created_at=datetime.utcnow(),
+        ))
+        guidance_saved = True
 
     db.commit()
     return {"status": "ok", "guidance_saved": guidance_saved}

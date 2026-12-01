@@ -16,6 +16,7 @@ The sweeper runs in the background on the main event loop:
 from __future__ import annotations
 
 import asyncio
+import uuid
 from datetime import datetime, timedelta
 from typing import List
 
@@ -32,6 +33,8 @@ logger = get_logger(__name__)
 SWEEP_INTERVAL_SECONDS = 300
 MAX_PROCESSED_PER_SWEEP = 10
 STUCK_ENDING_MINUTES = 15
+MAX_SUMMARY_ATTEMPTS = 4
+SUMMARY_RETRY_MINUTES = 20
 
 
 def _last_activity(db, session: SessionModel) -> datetime:
@@ -81,7 +84,57 @@ async def sweep_once() -> int:
                 to_process.append(str(session.id))
         db.commit()
 
+    # Recaps that failed (provider outage, refusal) are retried a few times.
+    retry: List[str] = []
+    with SessionLocal() as db:
+        from app.db.models import SessionSummary
+
+        recent_failed = (
+            db.query(SessionModel)
+            .filter(
+                SessionModel.status.in_(["concluded", "pending_actions"]),
+                SessionModel.ended_at >= summary_cutoff,
+                SessionModel.current_context["summary_attempts"].isnot(None),
+            )
+            .limit(50)
+            .all()
+        )
+        for session in recent_failed:
+            context = session.current_context or {}
+            attempts = int(context.get("summary_attempts") or 0)
+            last = context.get("summary_last_attempt")
+            if attempts >= MAX_SUMMARY_ATTEMPTS:
+                continue
+            if last and datetime.fromisoformat(last) > now - timedelta(minutes=SUMMARY_RETRY_MINUTES):
+                continue
+            if db.query(SessionSummary.session_id).filter(SessionSummary.session_id == session.id).first():
+                continue
+            retry.append(str(session.id))
+
     processed = 0
+    for session_id in retry[:MAX_PROCESSED_PER_SWEEP]:
+        from app.therapy import summaries
+
+        db = SessionLocal()
+        try:
+            session = db.get(SessionModel, uuid.UUID(session_id))
+            result = await summaries.summarize_session(db, session)
+            session = db.get(SessionModel, session.id)
+            context = dict(session.current_context or {})
+            if result.get("status") == "failed":
+                context["summary_attempts"] = int(context.get("summary_attempts") or 0) + 1
+                context["summary_last_attempt"] = datetime.utcnow().isoformat()
+            else:
+                context.pop("summary_attempts", None)
+                context.pop("summary_last_attempt", None)
+            session.current_context = context
+            db.commit()
+            processed += 1
+        except Exception:  # noqa: BLE001
+            logger.exception("summary_retry_failed session=%s", session_id)
+        finally:
+            db.close()
+
     for session_id in to_process[:MAX_PROCESSED_PER_SWEEP]:
         db = SessionLocal()
         try:

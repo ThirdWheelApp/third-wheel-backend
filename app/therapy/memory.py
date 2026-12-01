@@ -8,9 +8,10 @@ Information-flow rules (enforced here, in one place):
 - Shared memory (RelationshipProfile, joint SessionSummaries, GroupContext,
   tasks) comes only from joint sessions or shared actions, so it may appear in
   either partner's prompts.
-- The only private-derived input to a joint prompt is redacted therapist
-  guidance (JointGuidanceContext), which is sanitized before storage and is
-  phrased as facilitation strategy, never as facts.
+- The only private-derived input to a joint prompt is a content-free pacing
+  setting ("keep the pace gentle"), derived from JointGuidanceContext rows of
+  the last PACING_WINDOW_DAYS. No free text from a private session ever
+  reaches a joint prompt, so nothing private can leak through it.
 """
 
 from __future__ import annotations
@@ -22,7 +23,6 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy.orm import Session as DBSession
 
-from app.config.prompts import format_joint_guidance_for_llm
 from app.db.models import (
     CheckIn,
     Group,
@@ -37,6 +37,7 @@ from app.db.models import (
 )
 
 ACTIVE_TASK_STATUSES = ("active", "awaiting_verification", "needs_work")
+PACING_WINDOW_DAYS = 60
 
 
 def _uuid(value: Any) -> Optional[uuid.UUID]:
@@ -105,8 +106,7 @@ class JointContext:
     joint_summaries: List[Dict[str, Any]] = field(default_factory=list)
     tasks: List[Dict[str, Any]] = field(default_factory=list)
     legacy_shared_notes: List[str] = field(default_factory=list)
-    guidance_text: str = ""
-    has_sensitive_guidance: bool = False
+    pacing_gentle: bool = False
     prior_joint_sessions: int = 0
     days_since_last_joint: Optional[int] = None
 
@@ -266,15 +266,18 @@ def load_joint_context(db: DBSession, session: SessionModel) -> JointContext:
         .limit(10)
         .all()
     )
-    guidance_rows = (
-        db.query(JointGuidanceContext)
-        .filter(JointGuidanceContext.group_id == group_uuid, JointGuidanceContext.active == True)  # noqa: E712
-        .order_by(JointGuidanceContext.created_at.desc())
-        .limit(6)
-        .all()
+    from datetime import timedelta
+
+    pacing_gentle = (
+        db.query(JointGuidanceContext.id)
+        .filter(
+            JointGuidanceContext.group_id == group_uuid,
+            JointGuidanceContext.active == True,  # noqa: E712
+            JointGuidanceContext.created_at >= now - timedelta(days=PACING_WINDOW_DAYS),
+        )
+        .first()
+        is not None
     )
-    guidance_payloads = [row.data for row in guidance_rows if row.data]
-    has_sensitive = any(int((g or {}).get("sensitivity_level", 0) or 0) >= 7 for g in guidance_payloads)
 
     previous_joint = (
         db.query(SessionModel)
@@ -292,8 +295,7 @@ def load_joint_context(db: DBSession, session: SessionModel) -> JointContext:
         joint_summaries=[_summary_entry(r, now) for r in joint_rows],
         tasks=task_entries(db, group_uuid, participant_ids),
         legacy_shared_notes=[str((r.data or {}).get("text", "")).strip() for r in legacy_rows if (r.data or {}).get("text")],
-        guidance_text=format_joint_guidance_for_llm(guidance_payloads),
-        has_sensitive_guidance=has_sensitive,
+        pacing_gentle=pacing_gentle,
         prior_joint_sessions=len(previous_joint),
         days_since_last_joint=_days_ago(last_started, now),
     )
@@ -458,13 +460,9 @@ def render_joint_context(ctx: JointContext) -> str:
     if ctx.legacy_shared_notes and not ctx.joint_summaries:
         sections.append("Older shared notes:\n" + _bullets(ctx.legacy_shared_notes, 6))
     sections.append("</couple_context>")
-    if ctx.guidance_text:
+    if ctx.pacing_gentle:
         sections.append(
-            "<facilitation_guidance>\n"
-            "Internal pacing guidance distilled from each partner's individual work. It contains no facts and "
-            "must never be referred to, hinted at, or used to steer the topic. Use it only to adjust your pace, "
-            "gentleness and safety if the partners themselves raise related ground.\n"
-            f"{ctx.guidance_text}\n"
-            "</facilitation_guidance>"
+            "<facilitation_setting>\nKeep the pace gentle in this session and never press either partner to "
+            "disclose more than they choose to share.\n</facilitation_setting>"
         )
     return "\n\n".join(sections)

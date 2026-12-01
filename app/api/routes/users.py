@@ -190,7 +190,10 @@ async def get_current_user_profile(
 
     Extracts user ID from JWT token and returns their profile.
     """
-    user = db.query(User).filter(User.id == uuid.UUID(current_user_id)).first()
+    from app.db.models import Session as SessionModel, UserProfile
+
+    user_uuid = uuid.UUID(current_user_id)
+    user = db.query(User).filter(User.id == user_uuid).first()
 
     if not user:
         raise HTTPException(
@@ -198,7 +201,16 @@ async def get_current_user_profile(
             detail="User profile not found. Please initialize your account."
         )
 
-    return user
+    # Intake is done once its answers are saved. People who used the app
+    # before intake was saved server-side (they have sessions) count as done.
+    profile = db.query(UserProfile).filter(UserProfile.user_id == user_uuid).first()
+    intake_done = bool(((profile.data or {}).get("intake") or {}).get("completed_at")) if profile else False
+    if not intake_done:
+        intake_done = db.query(SessionModel.id).filter(SessionModel.participants.any(user_uuid)).first() is not None
+
+    response = UserResponse.model_validate(user)
+    response.has_completed_intake = intake_done
+    return response
 
 
 INTAKE_FIELDS = ("why_here", "relationship", "partner", "goals")
@@ -259,7 +271,8 @@ async def save_intake(
             max_tokens=1500,
             effort="low",
             cache=False,
-            timeout=30.0,
+            timeout=18.0,
+            max_retries=1,
         )
         reflection = result.text.strip() or None
     except LLMError:

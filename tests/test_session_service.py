@@ -67,7 +67,7 @@ PRIVATE_PAYLOAD = {
         "people": [{"name": "Jordan", "relation": "partner", "note": "often on phone"}],
         "identity_notes": [],
     },
-    "joint_guidance": {"applicable": False, "guidance": ""},
+    "joint_pacing": "normal",
 }
 
 
@@ -204,36 +204,37 @@ def test_solo_private_session_builds_summary_and_profile(db_session, monkeypatch
     assert profile.data["people"][0]["name"] == "Jordan"
 
 
-def test_private_guidance_is_stored_only_when_it_contains_no_private_specifics(db_session, monkeypatch):
+def test_private_session_can_only_set_a_content_free_pacing_flag(db_session, monkeypatch):
+    from app.db.models import SafetyEvent
+
     alex, jordan, group = _users_and_group(db_session)
     texts = [
         (str(alex.id), "Alex", "I had an affair with Dana from work and Jordan doesn't know."),
         ("therapist", "AI Therapist", "Thank you for trusting me with that."),
     ]
-    leaky = dict(PRIVATE_PAYLOAD, joint_guidance={
-        "applicable": True,
-        "guidance": "Alex had an affair with Dana from work; steer toward honesty.",
-    })
     session = _session_with_messages(
         db_session, group_id=group.id, participants=[alex.id], session_type="private", texts=texts,
     )
-    monkeypatch.setattr(summaries, "complete_json", _fake_json(leaky))
+    monkeypatch.setattr(summaries, "complete_json", _fake_json(dict(PRIVATE_PAYLOAD, joint_pacing="gentle")))
     asyncio.run(SessionService(db_session).process_ended_session(str(session.id)))
-    assert db_session.query(JointGuidanceContext).count() == 0
-
-    clean = dict(PRIVATE_PAYLOAD, joint_guidance={
-        "applicable": True,
-        "guidance": "One partner may need extra gentleness and a slower pace when trust comes up; avoid pressing either partner to disclose.",
-    })
-    session2 = _session_with_messages(
-        db_session, group_id=group.id, participants=[alex.id], session_type="private", texts=texts,
-    )
-    monkeypatch.setattr(summaries, "complete_json", _fake_json(clean))
-    asyncio.run(SessionService(db_session).process_ended_session(str(session2.id)))
     rows = db_session.query(JointGuidanceContext).all()
     assert len(rows) == 1
-    assert "Dana" not in rows[0].data["guidance"]
-    assert "affair" not in rows[0].data["guidance"].lower()
+    assert rows[0].data["pacing"] == "gentle"
+    stored = str(rows[0].data).lower()
+    assert "dana" not in stored and "affair" not in stored and "guidance" not in rows[0].data
+
+    # A session that touched on safety never produces a joint setting.
+    risky = _session_with_messages(
+        db_session, group_id=group.id, participants=[alex.id], session_type="private",
+        texts=[(str(alex.id), "Alex", "I'm scared of Jordan when they drink.")],
+    )
+    db_session.add(SafetyEvent(
+        id=uuid.uuid4(), session_id=risky.id, user_id=alex.id, level="high",
+        categories=["intimate_partner_violence"], source="classifier",
+    ))
+    db_session.commit()
+    asyncio.run(SessionService(db_session).process_ended_session(str(risky.id)))
+    assert db_session.query(JointGuidanceContext).count() == 1
 
 
 def test_joint_session_summary_updates_shared_profile(db_session, monkeypatch):

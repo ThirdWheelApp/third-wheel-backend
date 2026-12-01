@@ -372,10 +372,11 @@ async def get_session_summary(
         raise HTTPException(status_code=403, detail="Not authorized to access this session")
     payload = summary_payload(db, session_uuid)
     if payload:
-        return {"status": "ready", "summary": payload}
+        return {"status": "ready", "summary": payload, "sessionStatus": session.status}
     if session.status in {"ending"}:
-        return {"status": "pending", "summary": None}
-    return {"status": "none", "summary": None}
+        return {"status": "pending", "summary": None, "sessionStatus": session.status}
+    # "none": no recap exists (still active, or nothing to summarize).
+    return {"status": "none", "summary": None, "sessionStatus": session.status}
 
 
 @router.get("/{session_id}/messages")

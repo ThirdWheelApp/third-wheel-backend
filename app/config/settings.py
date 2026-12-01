@@ -76,9 +76,12 @@ class Settings(BaseSettings):
     # task extraction). Defaults to LLM_MODEL when unset.
     LLM_UTILITY_MODEL: Optional[str] = None
 
-    # Model for the per-message crisis/risk classifier. Defaults to the
-    # utility model when unset.
-    LLM_SAFETY_MODEL: Optional[str] = None
+    # Model for the per-message crisis/risk classifier. Private replies are
+    # held until it answers, so speed matters. On the labelled set in
+    # evals/classifier_eval.py (2026-12-01) Haiku 5.5 matched Opus 5.5 on
+    # recall (100%), had fewer false alarms (0% vs 5%) and half the latency
+    # (0.8s vs 1.6s median). Re-run that eval before changing it.
+    LLM_SAFETY_MODEL: Optional[str] = "claude-haiku-5-5"
 
     # Reasoning effort for therapist replies on models that support it.
     # "low" keeps time-to-first-word near one second on Opus-class models.

@@ -184,7 +184,7 @@ PRIVATE_SUMMARY_SYSTEM = """You write the end-of-session record for a private on
    - goals, themes, what_helps: short phrases, up to 5 each.
    - people: important people mentioned, with relation and a brief note; include the partner. Only stated facts.
    - identity_notes: identity details they stated (pronouns, relationship structure), only as stated.
-4. joint_guidance: only if they are in a relationship using the app. If something from this session should shape the PACE or SAFETY of future joint sessions (for example they're carrying guilt or fear, need to go slowly, or aren't ready to discuss a topic), write one or two sentences of facilitation strategy that contain NO facts, events, topics, categories or labels from the session (never mention affairs, money, health, sex, family, secrets, or "private"). Example: "One partner may need extra time and gentleness before discussing trust; keep the pace slow and avoid pressing either partner to disclose." Set applicable false if nothing qualifies, and ALWAYS set it false if the session touched on safety (fear of the partner, abuse, coercion, self-harm or suicide): those must never influence joint sessions.
+4. joint_pacing: "gentle" only if they are in a relationship using the app and, based on this session, future joint sessions should go slowly and never press anyone to disclose (for example they are carrying guilt or shame, or aren't ready to discuss something with their partner). Otherwise "normal". It must be "normal" whenever the session touched on safety (fear of the partner, abuse, coercion, self-harm or suicide): those must never influence joint sessions. This is a single setting; it never carries any content.
 
 Return JSON only."""
 
@@ -222,19 +222,11 @@ PRIVATE_SUMMARY_SCHEMA = {
             "required": ["summary", "goals", "themes", "what_helps", "people", "identity_notes"],
             "additionalProperties": False,
         },
-        "joint_guidance": {
-            "type": "object",
-            "properties": {
-                "applicable": {"type": "boolean"},
-                "guidance": {"type": "string"},
-            },
-            "required": ["applicable", "guidance"],
-            "additionalProperties": False,
-        },
+        "joint_pacing": {"type": "string", "enum": ["normal", "gentle"]},
     },
     "required": [
         "title", "summary_for_user", "takeaways", "practices", "next_time",
-        "therapist_note", "profile", "joint_guidance",
+        "therapist_note", "profile", "joint_pacing",
     ],
     "additionalProperties": False,
 }

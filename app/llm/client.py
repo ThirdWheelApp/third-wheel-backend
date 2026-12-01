@@ -13,6 +13,7 @@ Design rules:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -20,6 +21,7 @@ from dataclasses import dataclass
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 import anthropic
+import httpx
 
 from app.config.settings import settings
 from app.utils.logger import get_logger
@@ -208,6 +210,7 @@ async def complete_text(
     effort: Optional[str] = "low",
     cache: bool = True,
     timeout: float = 60.0,
+    max_retries: int = 2,
 ) -> LLMResult:
     """Single non-streaming text completion."""
     model = model or settings.therapist_model
@@ -221,7 +224,7 @@ async def complete_text(
         effort=effort, cache=cache,
     )
     started = time.perf_counter()
-    client = _get_client().with_options(timeout=timeout)
+    client = _get_client().with_options(timeout=timeout, max_retries=max_retries)
     try:
         if _uses_fallbacks(model):
             message = await client.beta.messages.create(
@@ -229,7 +232,7 @@ async def complete_text(
             )
         else:
             message = await client.messages.create(**params)
-    except anthropic.APIError as exc:
+    except (anthropic.APIError, httpx.HTTPError) as exc:
         logger.warning("llm_call_failed purpose=%s model=%s error=%s", purpose, model, type(exc).__name__)
         raise LLMError(f"{purpose} failed: {type(exc).__name__}") from exc
 
@@ -250,6 +253,7 @@ async def complete_json(
     max_tokens: int = 2000,
     effort: Optional[str] = "low",
     timeout: float = 45.0,
+    max_retries: int = 2,
 ) -> tuple[Dict[str, Any], LLMResult]:
     """Structured-output completion; returns (parsed_json, result)."""
     model = model or settings.utility_model
@@ -263,10 +267,10 @@ async def complete_json(
         effort=effort, cache=False, json_schema=schema,
     )
     started = time.perf_counter()
-    client = _get_client().with_options(timeout=timeout)
+    client = _get_client().with_options(timeout=timeout, max_retries=max_retries)
     try:
         message = await client.messages.create(**params)
-    except anthropic.APIError as exc:
+    except (anthropic.APIError, httpx.HTTPError) as exc:
         logger.warning("llm_call_failed purpose=%s model=%s error=%s", purpose, model, type(exc).__name__)
         raise LLMError(f"{purpose} failed: {type(exc).__name__}") from exc
 
@@ -318,8 +322,10 @@ class TextStream:
         effort: Optional[str] = "low",
         cache: bool = True,
         timeout: float = 60.0,
+        max_retries: int = 2,
     ) -> None:
         self.purpose = purpose
+        self.max_retries = max_retries
         self.model = model or settings.therapist_model
         self.system = system
         self.messages = messages
@@ -353,7 +359,7 @@ class TextStream:
             max_tokens=self.max_tokens, effort=self.effort, cache=self.cache,
         )
         started = time.perf_counter()
-        client = _get_client().with_options(timeout=self.timeout)
+        client = _get_client().with_options(timeout=self.timeout, max_retries=self.max_retries)
         try:
             if _uses_fallbacks(self.model):
                 manager = client.beta.messages.stream(
@@ -367,7 +373,9 @@ class TextStream:
                         self.text += chunk
                         yield chunk
                 final = await stream.get_final_message()
-        except anthropic.APIError as exc:
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - mid-stream transport errors are not APIError
             logger.warning(
                 "llm_stream_failed purpose=%s model=%s error=%s", self.purpose, self.model, type(exc).__name__
             )
@@ -376,7 +384,8 @@ class TextStream:
         self.result = _result_from(final, model=self.model, purpose=self.purpose, started=started)
         self.result.text = self.text or self.result.text
         _log_result(self.result)
-        if self.result.stop_reason == "refusal" and not self.text.strip():
+        if self.result.stop_reason == "refusal":
+            # Partial output from a refused response is incomplete: discard it.
             raise LLMRefusal(f"{self.purpose} refused")
 
 
