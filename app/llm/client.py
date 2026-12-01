@@ -200,6 +200,36 @@ def _log_result(result: LLMResult) -> None:
     )
 
 
+
+def _openai_compatible() -> bool:
+    return (settings.LLM_PROVIDER or "").strip().lower() in {"openai_compatible", "openai-compatible", "openai"}
+
+
+async def _compat_complete(
+    *, purpose: str, system: Any, messages: List[Dict[str, Any]], max_tokens: int,
+    timeout: float, max_retries: int, schema: Optional[Dict[str, Any]] = None,
+) -> LLMResult:
+    from app.llm import openai_compat
+
+    started = time.perf_counter()
+    try:
+        out = await openai_compat.complete(
+            system=system, messages=messages, max_tokens=max_tokens,
+            timeout=timeout, max_retries=max_retries, schema=schema,
+        )
+    except Exception as exc:  # noqa: BLE001 - transport, HTTP and config errors
+        logger.warning("llm_call_failed purpose=%s provider=openai_compatible error=%s", purpose, type(exc).__name__)
+        raise LLMError(f"{purpose} failed: {type(exc).__name__}") from exc
+    result = LLMResult(
+        text=out["text"], model=settings.OPENAI_COMPAT_MODEL, purpose=purpose,
+        latency_ms=int((time.perf_counter() - started) * 1000),
+        input_tokens=out.get("input_tokens") or 0, output_tokens=out.get("output_tokens") or 0,
+        stop_reason=out.get("stop_reason"),
+    )
+    _log_result(result)
+    return result
+
+
 async def complete_text(
     *,
     purpose: str,
@@ -218,6 +248,11 @@ async def complete_text(
         from app.llm import mock
 
         return await mock.complete_text(purpose=purpose, system=system, messages=messages, model=model)
+    if _openai_compatible():
+        return await _compat_complete(
+            purpose=purpose, system=system, messages=messages, max_tokens=max_tokens,
+            timeout=timeout, max_retries=max_retries,
+        )
 
     params = _build_params(
         model=model, system=system, messages=messages, max_tokens=max_tokens,
@@ -262,20 +297,26 @@ async def complete_json(
 
         return await mock.complete_json(purpose=purpose, system=system, messages=messages, schema=schema, model=model)
 
-    params = _build_params(
-        model=model, system=system, messages=messages, max_tokens=max_tokens,
-        effort=effort, cache=False, json_schema=schema,
-    )
-    started = time.perf_counter()
-    client = _get_client().with_options(timeout=timeout, max_retries=max_retries)
-    try:
-        message = await client.messages.create(**params)
-    except (anthropic.APIError, httpx.HTTPError) as exc:
-        logger.warning("llm_call_failed purpose=%s model=%s error=%s", purpose, model, type(exc).__name__)
-        raise LLMError(f"{purpose} failed: {type(exc).__name__}") from exc
+    if _openai_compatible():
+        result = await _compat_complete(
+            purpose=purpose, system=system, messages=messages, max_tokens=max_tokens,
+            timeout=timeout, max_retries=max_retries, schema=schema,
+        )
+    else:
+        params = _build_params(
+            model=model, system=system, messages=messages, max_tokens=max_tokens,
+            effort=effort, cache=False, json_schema=schema,
+        )
+        started = time.perf_counter()
+        client = _get_client().with_options(timeout=timeout, max_retries=max_retries)
+        try:
+            message = await client.messages.create(**params)
+        except (anthropic.APIError, httpx.HTTPError) as exc:
+            logger.warning("llm_call_failed purpose=%s model=%s error=%s", purpose, model, type(exc).__name__)
+            raise LLMError(f"{purpose} failed: {type(exc).__name__}") from exc
 
-    result = _result_from(message, model=model, purpose=purpose, started=started)
-    _log_result(result)
+        result = _result_from(message, model=model, purpose=purpose, started=started)
+        _log_result(result)
     if result.stop_reason == "refusal":
         raise LLMRefusal(f"{purpose} refused")
     try:
@@ -352,6 +393,34 @@ class TextStream:
                 latency_ms=int((time.perf_counter() - started) * 1000),
                 stop_reason="end_turn",
             )
+            return
+
+        if _openai_compatible():
+            from app.llm import openai_compat
+
+            started = time.perf_counter()
+            final: Dict[str, Any] = {}
+            try:
+                async for chunk in openai_compat.stream(
+                    system=self.system, messages=self.messages, max_tokens=self.max_tokens,
+                    timeout=self.timeout, final=final,
+                ):
+                    self.text += chunk
+                    yield chunk
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "llm_stream_failed purpose=%s provider=openai_compatible error=%s", self.purpose, type(exc).__name__
+                )
+                raise LLMError(f"{self.purpose} stream failed: {type(exc).__name__}") from exc
+            self.result = LLMResult(
+                text=self.text, model=settings.OPENAI_COMPAT_MODEL, purpose=self.purpose,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                input_tokens=final.get("input_tokens") or 0, output_tokens=final.get("output_tokens") or 0,
+                stop_reason=final.get("stop_reason") or "end_turn",
+            )
+            _log_result(self.result)
             return
 
         params = _build_params(

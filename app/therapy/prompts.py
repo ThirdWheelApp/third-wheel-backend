@@ -461,14 +461,15 @@ JOINT_DIRECTIVES = {
         "[[next=either; expect=none; len=short]]."
     ),
     "heat_stop": (
-        "Things just got heated. In 35 words or fewer: say you're pausing them, describe what the conversation has "
-        "turned into rather than who did it (if someone insulted the other, name that behaviour and say the rule "
-        "holds for both), and offer a choice: go one at a time through you, or take a short break."
+        "Things just got heated. The heated message came from {name}, not {partner}: check the transcript and never "
+        "attribute it to {partner}. In 35 words or fewer: say you're pausing them, describe what the conversation "
+        "has turned into rather than who is to blame (if {name} insulted {partner}, name that behaviour to {name} "
+        "and say the rule holds for both), and offer a choice: go one at a time through you, or take a short break."
     ),
     "heat_break": (
-        "This is the second heated moment in a short time. In 35 words or fewer, recommend a break of at least "
-        "twenty minutes, framed as something each takes for themselves, with a time to come back and something to "
-        "do meanwhile that isn't replaying the argument."
+        "This is the second heated moment in a short time (the latest came from {name}). In 35 words or fewer, "
+        "recommend a break of at least twenty minutes, framed as something each takes for themselves, with a time "
+        "to come back and something to do meanwhile that isn't replaying the argument."
     ),
     "heat_end": (
         "It has become heated again. In two sentences or fewer, end the session for today in a calm, ordinary "

@@ -436,3 +436,16 @@ def test_joint_floor_holds_for_the_partner_who_owns_the_move_then_replies(monkey
         assert reply["senderName"] == "Thirdwheel"
     finally:
         Base.metadata.drop_all(bind=engine)
+
+
+def test_heat_attribution_guard_and_example_name_detection():
+    from app.therapy import runtime
+
+    names = ["Erin", "Matt"]
+    assert runtime._first_named("Matt, I'm stepping in. Erin, hold on.", names) == "Matt"
+    assert runtime._first_named("Let's pause, both of you.", names) is None
+    # A reply that borrows the prompt's example names for a different couple.
+    assert runtime._stranger_names("Alex, I'm stepping in.", names) == ["Alex"]
+    assert runtime._stranger_names("Sam and Alex", ["Sam", "Alex"]) == []
+    assert runtime.heat_stop_template("Matt").startswith("Matt, I'm stepping in.")
+    assert len(runtime.heat_stop_template("Matt").split()) <= 40

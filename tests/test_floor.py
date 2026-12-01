@@ -172,16 +172,16 @@ def test_heat_cuts_in_fast_even_while_someone_types_and_escalates_on_repeats():
     s.on_typing(B, True, 10.5)
     assert F.decide(s, 11).kind == "wait"
     d = F.decide(s, 10 + F.HEAT_MAX_S)
-    assert d.kind == "generate" and d.directive == "heat_stop"
+    assert d.kind == "generate" and d.directive == "heat_stop:Alex"
     guide_says(s, "Alex, I'm stepping in.", 17, "[[next=Alex; expect=answer; len=short]]")
 
     s.on_message(B, "shut up", 100)
     d = F.decide(s, 100 + F.HEAT_MAX_S)
-    assert d.directive == "heat_break"
+    assert d.directive == "heat_break:Sam"
     guide_says(s, "Let's take a break.", 107)
 
     s.on_message(A, "fuck you", 200)
-    assert F.decide(s, 200 + F.HEAT_MAX_S).directive == "heat_end"
+    assert F.decide(s, 200 + F.HEAT_MAX_S).directive == "heat_end:Alex"
 
 
 # -- presence --------------------------------------------------------------------------

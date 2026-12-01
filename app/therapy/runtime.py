@@ -152,6 +152,36 @@ def _trim_to_sentence(text: str) -> str:
 # Per-person safety state stored in the private profile
 # ---------------------------------------------------------------------------
 
+# Names used in the joint prompt's examples. A reply that uses one of them for
+# a couple who aren't called that has copied an example, not read the room.
+_EXAMPLE_NAMES = ("Alex", "Sam")
+
+
+def _first_named(text: str, names: List[str]) -> Optional[str]:
+    """The partner a reply addresses first (earliest name mention)."""
+    best: Optional[tuple] = None
+    for name in names:
+        first = (name or "").split()[0] if name else ""
+        if not first:
+            continue
+        match = re.search(rf"\b{re.escape(first)}\b", text or "")
+        if match and (best is None or match.start() < best[0]):
+            best = (match.start(), name)
+    return best[1] if best else None
+
+
+def _stranger_names(text: str, names: List[str]) -> List[str]:
+    real = {(n or "").split()[0].lower() for n in names if n}
+    return [n for n in _EXAMPLE_NAMES if n.lower() not in real and re.search(rf"\b{n}\b", text or "")]
+
+
+def heat_stop_template(name: str) -> str:
+    return (
+        f"{name}, I'm stepping in. That was a hit, and hits aren't okay in here, from either of you. "
+        "Let's slow down: one at a time through me, or a short break first. Which would you two prefer?"
+    )
+
+
 def _update_safety_state(user_id: str, updater) -> None:
     try:
         with SessionLocal() as db:
@@ -1075,8 +1105,27 @@ class SessionRuntime:
                 self._cancel_risk(risk_task)
 
         control, reply = floor_mod.parse_control(result.text)
+        names = list(fl.partners.values()) if fl is not None else []
+        if reply and names and _stranger_names(reply, names):
+            # Copied a name from the prompt's examples: ask once more, explicitly.
+            control, reply = await self._joint_regenerate(
+                f"Your draft used a name that isn't one of these partners. Their names are {' and '.join(names)}; "
+                "use only those, and attribute each message to the person who actually wrote it.",
+                trigger, directive,
+            )
+            if reply and _stranger_names(reply, names):
+                reply = None
+        if directive and directive.startswith("heat_stop:") and reply:
+            hot = directive.split(":", 1)[1]
+            if _first_named(reply, names) not in (None, hot):
+                # Never pin a hurtful message on the wrong partner.
+                reply = heat_stop_template(hot)
+                control = floor_mod.Control(next="both", expect="choice", length="short")
         if (control and control.passed) or not reply:
-            if directive and not directive.startswith(("start_closing", "suggest_ending")):
+            if directive and directive.startswith("heat_stop:"):
+                reply = heat_stop_template(directive.split(":", 1)[1])
+                control = floor_mod.Control(next="both", expect="choice", length="short")
+            elif directive and not directive.startswith(("start_closing", "suggest_ending")):
                 control, reply = await self._joint_regenerate(
                     "A directive applies to this turn: write the message now. Do not pass.", trigger, directive,
                 )
@@ -1097,7 +1146,7 @@ class SessionRuntime:
             return
         if fl is not None:
             fl.on_guide_message(reply, control, time.monotonic(), seen_until=seen_until)
-        if directive == "heat_end":
+        if directive and directive.startswith("heat_end"):
             await self._end_joint_session("heat")
             return
         self.spawn(self._joint_post_turn())

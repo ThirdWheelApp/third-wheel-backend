@@ -70,6 +70,17 @@ class Settings(BaseSettings):
     # LLM CONFIGURATION
     # ==========================================
     # Model for the therapist's voice (private and joint replies, openers).
+    # "anthropic" (default) or "openai_compatible" (e.g. a self-hosted model
+    # behind an authenticated gateway). With openai_compatible every purpose uses
+    # OPENAI_COMPAT_MODEL.
+    LLM_PROVIDER: str = "anthropic"
+    OPENAI_COMPAT_BASE_URL: Optional[str] = None
+    OPENAI_COMPAT_API_KEY: Optional[str] = None
+    OPENAI_COMPAT_MODEL: str = "qwen3.6:35b-a3b-bf16"
+    OPENAI_COMPAT_CONTEXT_TOKENS: int = 16384
+    OPENAI_COMPAT_MAX_OUTPUT_TOKENS: int = 2048
+    OPENAI_COMPAT_MAX_CONCURRENCY: int = 2
+    OPENAI_COMPAT_REASONING_EFFORT: Optional[str] = "none"
     LLM_MODEL: str = "claude-opus-5-5"
 
     # Model for structured background work (session summaries, memory,

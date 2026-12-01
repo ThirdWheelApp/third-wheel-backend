@@ -212,6 +212,7 @@ class Floor:
     absent_notice_given: bool = False
     closing_announced: bool = False
     calm_streak: int = 0
+    hot_sender: Optional[str] = None               # who sent the latest heated message
 
     # -- helpers -----------------------------------------------------------
 
@@ -297,6 +298,7 @@ class Floor:
             self.heat_events.append(now)
             self.heat = "high"
             self.calm_streak = 0
+            self.hot_sender = sender
         elif level == "rising":
             if self.heat == "low":
                 self.heat = "rising"
@@ -438,6 +440,10 @@ def decide(s: Floor, now: float) -> Decision:
         if s.quiet_for(HEAT_QUIET_S, now) or now - last_hot >= HEAT_MAX_S:
             repeats = s.heat_events_within(REPEAT_HEAT_WINDOW_S, now)
             directive = {1: "heat_stop"}.get(repeats, "heat_break" if repeats == 2 else "heat_end")
+            if s.hot_sender in s.partners:
+                # Say who it came from: attributing a hurtful message to the
+                # wrong partner would do real damage.
+                directive = f"{directive}:{s.name(s.hot_sender)}"
             return _go("heat", directive=directive)
         return _wait(min(HEAT_QUIET_S, HEAT_MAX_S - (now - last_hot)))
 
