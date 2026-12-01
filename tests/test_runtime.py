@@ -557,7 +557,9 @@ def test_hinted_fear_from_partner_without_the_floor_ends_session_quietly(monkeyp
             rt.stop_floor()
 
         asyncio.run(scenario())
-        assert calls and calls[0] == "crisis_reply"          # went straight to the safety protocol
+        assert calls == []                                    # fixed, neutral words: no model call
+        ending = [m for _, m in recorder.events if m.get("type") == "message" and m.get("senderId") == "therapist"]
+        assert ending and ending[-1]["content"] == "Erin, Matt, let's stop here for today. I'll follow up with each of you separately."
         cards = [m for _, m in recorder.events if m.get("type") == "safetyResources"]
         assert cards and all(c["title"] == "Support is always available" for c in cards)
         with SessionLocal() as db:
@@ -567,3 +569,43 @@ def test_hinted_fear_from_partner_without_the_floor_ends_session_quietly(monkeyp
                 assert db.get(UserProfile, uuid.UUID(person)).data["safety"]["followup"]["kind"] == "joint_checkin"
     finally:
         Base.metadata.drop_all(bind=engine)
+
+
+@db_required
+def test_private_safety_protocol_is_not_repeated_without_escalation(monkeypatch, private_session):
+    from app.therapy import engine as therapy_engine
+
+    session_id, user_id = private_session
+    recorder = Recorder()
+    seen = []
+
+    class CapturingStream:
+        def __init__(self, **kwargs):
+            seen.append((kwargs.get("purpose"), "\n".join(b["text"] for b in kwargs.get("system") or [])))
+            self.text = ""
+            self.result = None
+
+        def __aiter__(self):
+            return self._run()
+
+        async def _run(self):
+            from app.llm import LLMResult
+            for chunk in ("I'm ", "here."):
+                self.text += chunk
+                yield chunk
+            self.result = LLMResult(text=self.text, model="fake", purpose="x", latency_ms=1, stop_reason="end_turn")
+
+    runtime = _patch_runtime(monkeypatch, recorder, CapturingStream)
+
+    async def scenario():
+        await runtime.handle_user_message(session_id, user_id, {"content": "I don't want to be alive", "clientMessageId": "1"}, object())
+        assert await _wait_for(lambda: recorder.types().count("streamEnd") == 1, timeout=8)
+        await runtime.handle_user_message(session_id, user_id, {"content": "I still don't want to be alive but I'm safe tonight, really", "clientMessageId": "2"}, object())
+        assert await _wait_for(lambda: recorder.types().count("streamEnd") == 2, timeout=8)
+
+    asyncio.run(scenario())
+    purposes = [p for p, _ in seen]
+    assert purposes.count("crisis_reply") == 1          # the protocol ran once
+    second_turn_systems = [sysm for p, sysm in seen[2:]] or [seen[-1][1]]
+    assert any(therapy_engine.SAFETY_FOLLOWTHROUGH_NOTE in sysm for sysm in second_turn_systems)
+    assert recorder.types().count("safetyResources") == 1

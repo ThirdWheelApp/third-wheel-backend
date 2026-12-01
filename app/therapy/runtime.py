@@ -333,6 +333,10 @@ class SessionRuntime:
         self.flagged_risk: Optional[RiskAssessment] = None
         self.flagged_speaker: Optional[str] = None
         self.risk_handled_through_seq = 0
+        # Private sessions: the highest risk already answered with the safety
+        # protocol, per person, so later turns follow through instead of
+        # repeating the same questions and resources.
+        self.protocol_sent: Dict[str, tuple] = {}
 
     # -- task bookkeeping ---------------------------------------------------
 
@@ -839,10 +843,12 @@ class SessionRuntime:
         await self._typing(True)
         risk_task = self._assess(pending, lines)
         extra_note = self.followup_note if self.followup_user == user_id else None
+        prior = self.protocol_sent.get(user_id)
+        notes = [n for n in (extra_note, engine.SAFETY_FOLLOWTHROUGH_NOTE if prior else None) if n]
 
         with SessionLocal() as db:
             session = db.get(SessionModel, _uuid(self.session_id))
-            request = engine.build_private_request(db, session, user_id, extra_note=extra_note)
+            request = engine.build_private_request(db, session, user_id, extra_note="\n\n".join(notes) or None)
         seq = await self._reserve_reply_seq()
         draft_stream = TextStream(
             purpose=request.purpose, system=request.system, messages=request.messages,
@@ -858,6 +864,11 @@ class SessionRuntime:
 
         try:
             risk = await self._await_risk(risk_task, pending, on_late=on_late)
+            if risk.needs_protocol and prior is not None:
+                rank = RISK_LEVELS.index(risk.level) if risk.level in RISK_LEVELS else 0
+                if rank <= prior[0] and set(risk.categories) <= prior[1]:
+                    # Same concern, no escalation: the draft already follows through.
+                    risk = RiskAssessment()
             if risk.needs_protocol:
                 held.cancel()
                 await self._private_protocol_reply(user_id, risk, seq=seq)
@@ -891,6 +902,9 @@ class SessionRuntime:
         nudge: Optional[str] = None,
     ) -> None:
         await self._record_safety(user_id, risk)
+        rank = RISK_LEVELS.index(risk.level) if risk.level in RISK_LEVELS else 0
+        prev_rank, prev_categories = self.protocol_sent.get(user_id, (0, frozenset()))
+        self.protocol_sent[user_id] = (max(rank, prev_rank), frozenset(prev_categories | set(risk.categories)))
         card = resource_card(risk) if risk.shows_resources else None
         card_shown = await self._send_card(user_id, card) if card else False
         await self._typing(True)
@@ -1060,9 +1074,18 @@ class SessionRuntime:
         elif interpersonal:
             for partner_id in partner_ids:
                 await self._send_card(partner_id, generic_support_card(), durable=True)
-            directive = "wind_down"
-            end_reason = "safety"
-            fallback = JOINT_WIND_DOWN_FALLBACK
+            # Fixed words, not model-written: an ordinary ending that points at
+            # no one (research/02 section 6.5), so the disclosure isn't exposed.
+            first_names = [n.split()[0] for n in names.values() if n] or []
+            ending = (", ".join(first_names) + ", " if first_names else "") + "let's stop here for today. I'll follow up with each of you separately."
+            ending = ending[0].upper() + ending[1:]
+            saved = await self._send_whole(ending, seq=seq)
+            self.consecutive_passes = 0
+            fl = self.ensure_floor()
+            if saved and fl is not None:
+                fl.on_guide_message(ending, floor_mod.Control(next="either", expect="none", length="short", end=True), time.monotonic())
+            await self._end_joint_session("safety")
+            return
         else:
             for partner_id in partner_ids:
                 await self._send_card(partner_id, generic_support_card(), durable=True)

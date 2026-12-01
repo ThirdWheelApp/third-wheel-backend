@@ -271,3 +271,11 @@ JOINT_CHECKIN_FOLLOWUP_NOTE = (
     "their partner. Don't assume what happened or who was affected, and never mention anything from their "
     "partner's private sessions. If they're fine, accept that warmly and let them lead."
 )
+
+
+SAFETY_FOLLOWTHROUGH_NOTE = (
+    "SAFETY CONTEXT (internal; never quote it). Earlier in this conversation you already checked on this "
+    "person's safety and support options are on their screen. Stay warm and attentive. Don't repeat the safety "
+    "questions or the resources unless the risk has grown, something new has come up, or they ask. If they've "
+    "said they're safe for now, believe them, and follow what they want to talk about."
+)
