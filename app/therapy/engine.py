@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session as DBSession
 
 from app.db.models import Message, Session as SessionModel
-from app.therapy import memory, prompts, transcript
+from app.therapy import floor as floor_mod, memory, prompts, transcript
 from app.therapy.safety import RiskAssessment, protocol_instructions
 
 
@@ -103,6 +103,7 @@ def build_joint_request(
     correction: Optional[str] = None,
     connected_ids: Optional[set] = None,
     nudge: Optional[str] = None,
+    state_block: Optional[str] = None,
 ) -> ReplyRequest:
     ctx = memory.load_joint_context(db, session)
     if not include_guidance:
@@ -120,9 +121,13 @@ def build_joint_request(
                 messages.append({"role": "user", "content": nudge})
         purpose = "crisis_reply" if risk and risk.needs_protocol else "joint_reply"
     extras = []
-    note = room_note(ctx, lines, connected_ids)
-    if note and not opener:
-        extras.append(note)
+    if state_block:
+        # The live floor's view of the room (presence, whose move, airtime, heat, directive).
+        extras.append(state_block)
+    else:
+        note = room_note(ctx, lines, connected_ids)
+        if note and not opener:
+            extras.append(note)
     if risk and risk.needs_protocol:
         extras.append(protocol_instructions(risk, joint=True, card_shown=True))
     if correction:
@@ -190,4 +195,69 @@ LATE_SAFETY_NUDGE = (
 LATE_SAFETY_NUDGE_JOINT = (
     "(No new message. After your last reply, the safety screen flagged a recent message. Address safety now "
     "as instructed, briefly and calmly, without naming who or what was flagged.)"
+)
+
+
+# ---------------------------------------------------------------------------
+# Joint sessions: the per-turn <session_state> block (research/02 section 4.3)
+# ---------------------------------------------------------------------------
+
+def _directive_text(directive: Optional[str], fl: "floor_mod.Floor") -> Optional[str]:
+    if not directive:
+        return None
+    key, _, arg = directive.partition(":")
+    template = prompts.JOINT_DIRECTIVES.get(key)
+    if not template:
+        return None
+    names = list(fl.partners.values())
+    if key == "hold_the_floor" and "->" in arg:
+        piler, owner = arg.split("->", 1)
+        return template.format(name=owner, partner=piler)
+    if not arg and key == "crisis_self_harm":
+        return template.format(name="the person who said it", partner="their partner")
+    name = arg or (names[0] if names else "")
+    partner = next((n for n in names if n != name), "your partner")
+    if key == "hold_for_partner":
+        present = [fl.name(pid) for pid in fl.partners if pid in fl.present]
+        name = present[0] if present else name
+        partner = next((n for n in names if n != name), "your partner")
+    return template.format(name=name, partner=partner)
+
+
+def render_session_state(
+    fl: "floor_mod.Floor",
+    now: float,
+    *,
+    trigger: str,
+    directive: Optional[str] = None,
+) -> str:
+    present = [fl.name(pid) for pid in fl.partners if pid in fl.present]
+    absent = [fl.name(pid) for pid in fl.partners if pid not in fl.present]
+    lines = [f"present: {', '.join(present) or 'nobody'}" + (f" (not connected: {', '.join(absent)})" if absent else "")]
+    move = fl.next_move
+    lines.append(f"next_move: {fl.name(move) if move in fl.partners else move}")
+    lines.append(f"trigger: {trigger}")
+    share = fl.partner_share(now)
+    guide = fl.guide_share()
+    if share or guide is not None:
+        parts = [f"{fl.name(pid)} {round(v * 100)}%" for pid, v in share.items()]
+        text = "airtime_10min: " + (" ".join(parts) if parts else "too early to tell")
+        if guide is not None:
+            text += f" | your share of all words {round(guide * 100)}%"
+        lines.append(text)
+    lines.append(f"heat: {fl.heat} (heated moments in last 10 min: {fl.heat_events_within(floor_mod.REPEAT_HEAT_WINDOW_S, now)})")
+    elapsed = max(0, int((now - fl.started_at) // 60))
+    lines.append(f"clock: {elapsed} min in (start closing around 30, suggest ending by 50)")
+    text = _directive_text(directive, fl)
+    lines.append(f"directive: {text}" if text else "directive: none")
+    return "<session_state>\n" + "\n".join(lines) + "\n</session_state>"
+
+
+JOINT_CHECKIN_FOLLOWUP_NOTE = (
+    "POST-SESSION CHECK-IN (internal; never quote or mention this note). This person's last joint session with "
+    "their partner ended early, and both partners get this same check-in. Open by checking it's a good moment to "
+    "talk privately and that nobody else can see their screen. Then ask, don't tell: how they are after that "
+    "session, whether they feel safe right now, and whether there was anything they couldn't say in front of "
+    "their partner. Don't assume what happened or who was affected, and never mention anything from their "
+    "partner's private sessions. If they're fine, accept that warmly and let them lead."
 )

@@ -231,52 +231,208 @@ def test_duplicate_send_returns_original(monkeypatch, private_session):
     assert len(acks) == 2 and acks[0]["messageId"] == acks[1]["messageId"]
 
 
+def _joint_fixture(db, *, status="active"):
+    from app.db.models import Group, Message, Session, User, UserProfile
+
+    erin = User(id=uuid.uuid4(), email=f"erin-{uuid.uuid4().hex[:6]}@example.com", name="Erin")
+    matt = User(id=uuid.uuid4(), email=f"matt-{uuid.uuid4().hex[:6]}@example.com", name="Matt")
+    db.add_all([erin, matt])
+    db.commit()
+    group = Group(id=uuid.uuid4(), partner1_id=erin.id, partner2_id=matt.id, partner2_email=matt.email, status="active")
+    db.add(group)
+    db.commit()
+    for person in (erin, matt):
+        db.add(UserProfile(user_id=person.id, data={"intake": {"safety_screen": "no", "completed_at": "2026-12-01T00:00:00"}}))
+    session = Session(id=uuid.uuid4(), group_id=group.id, type="joint", status=status,
+                      created_by=erin.id, participants=[erin.id, matt.id])
+    db.add(session)
+    db.commit()
+    db.add(Message(id=uuid.uuid4(), session_id=session.id, sender_id=str(erin.id), sender_name="Erin",
+                   content="Last week he grabbed my arm and I was scared.", sequence_number=1))
+    db.commit()
+    return str(erin.id), str(matt.id), group.id, str(session.id)
+
+
+class ConnectedRecorder(Recorder):
+    def __init__(self, connected):
+        super().__init__()
+        self.connected = set(connected)
+
+    def connected_user_ids(self, session_id):
+        return set(self.connected)
+
+
+def _fake_complete(text):
+    from app.llm import LLMResult
+
+    async def fake(**kwargs):
+        return LLMResult(text=text, model="fake", purpose=kwargs.get("purpose", ""), latency_ms=1, stop_reason="end_turn")
+
+    return fake
+
+
+async def _drain(rt):
+    while rt.background:
+        await asyncio.gather(*list(rt.background), return_exceptions=True)
+
+
 @db_required
-def test_joint_cards_are_neutral_and_followup_only_for_identified_person(monkeypatch):
+def test_partner_violence_in_joint_room_ends_quietly_closes_gate_and_checks_in_with_both(monkeypatch):
     from app.db.database import Base, SessionLocal, engine
-    from app.db.models import User, UserProfile
+    from app.db.models import Group, JointGateHold, Message, Session, SessionSummary, UserProfile
     from app.therapy import engine as therapy_engine
-    from app.therapy import memory, runtime
+    from app.therapy import gate, runtime
 
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
     try:
         with SessionLocal() as db:
-            erin = User(id=uuid.uuid4(), email="erin-rt@example.com", name="Erin")
-            matt = User(id=uuid.uuid4(), email="matt-rt@example.com", name="Matt")
-            db.add_all([erin, matt])
-            db.commit()
-            erin_id, matt_id = str(erin.id), str(matt.id)
-
-        recorder = Recorder()
+            erin_id, matt_id, group_id, session_id = _joint_fixture(db)
+            assert gate.check(db, db.get(Group, group_id)).open
+        recorder = ConnectedRecorder({erin_id, matt_id})
         monkeypatch.setattr(runtime, "manager", recorder)
-        rt = runtime.SessionRuntime(str(uuid.uuid4()))
-        ctx = memory.JointContext(
-            group_id=uuid.uuid4(),
-            partners=[{"id": erin_id, "name": "Erin"}, {"id": matt_id, "name": "Matt"}],
-            relationship=memory.RelationshipInfo(group_id=None),
-        )
-        request = therapy_engine.ReplyRequest(system=[], messages=[], purpose="joint_reply", joint_context=ctx)
+        monkeypatch.setattr(runtime, "complete_text", _fake_complete(
+            "[[next=either; expect=none; len=short]]\nErin, Matt, let's stop here for today. I'll follow up with each of you separately."
+        ))
+        rt = runtime.SessionRuntime(session_id)
+        rt.session_type = "joint"
         ipv = RiskAssessment(level="high", categories=["intimate_partner_violence"], at_risk_person="Erin")
 
-        # Unidentified: neutral for both, no follow-up anywhere.
-        asyncio.run(rt._send_joint_resources(request, None, ipv))
-        cards = [(target, m["title"]) for target, m in recorder.events if m.get("type") == "safetyResources"]
-        assert {target for target, _ in cards} == {erin_id, matt_id}
-        assert all(title == "Support is always available" for _, title in cards)
-        with SessionLocal() as db:
-            assert db.get(UserProfile, uuid.UUID(erin_id)) is None
+        async def scenario():
+            with SessionLocal() as db:
+                request = therapy_engine.build_joint_request(db, db.get(Session, uuid.UUID(session_id)))
+            await rt._joint_protocol_reply(request, ipv, seq=None, speaker_id=erin_id)
+            await _drain(rt)
 
-        # Identified: still neutral on screen; specific follow-up waits privately.
-        recorder.events.clear()
-        rt.card_sent_at.clear()
-        asyncio.run(rt._send_joint_resources(request, erin_id, ipv))
-        cards = [(target, m["title"]) for target, m in recorder.events if m.get("type") == "safetyResources"]
-        assert all(title == "Support is always available" for _, title in cards)
+        asyncio.run(scenario())
+
+        cards = [(target, m) for target, m in recorder.events if m.get("type") == "safetyResources"]
+        assert {target for target, _ in cards} == {erin_id, matt_id}
+        assert all(m["title"] == "Support is always available" for _, m in cards)
+        assert not any("799-7233" in str(m) for _, m in cards)   # no partner-violence card in the room
+
         with SessionLocal() as db:
-            erin_profile = db.get(UserProfile, uuid.UUID(erin_id))
-            matt_profile = db.get(UserProfile, uuid.UUID(matt_id))
-            assert erin_profile.data["safety"]["followup"]["categories"] == ["intimate_partner_violence"]
-            assert matt_profile is None
+            reply = db.query(Message).filter(Message.session_id == uuid.UUID(session_id), Message.sender_id == "therapist").one()
+            assert reply.content.startswith("Erin, Matt, let's stop here") and "[[" not in reply.content
+            assert "intimate" not in str(reply.message_metadata or {})
+            session = db.get(Session, uuid.UUID(session_id))
+            assert session.status in {"ending", "concluded"}
+            assert session.current_context["ended_reason"] == "safety"
+            assert db.query(JointGateHold).filter_by(group_id=group_id, reason="safety").count() == 1
+            assert not gate.check(db, db.get(Group, group_id)).open
+            recap = db.get(SessionSummary, uuid.UUID(session_id))
+            assert recap is not None and "arm" not in str(recap.data) and "scared" not in str(recap.data)
+            for person in (erin_id, matt_id):
+                followup = db.get(UserProfile, uuid.UUID(person)).data["safety"]["followup"]
+                assert followup == {"kind": "joint_checkin", "created_at": followup["created_at"]}
+        statuses = [m.get("status") for _, m in recorder.events if m.get("type") == "sessionStatus"]
+        assert "ending" in statuses
+    finally:
+        Base.metadata.drop_all(bind=engine)
+
+
+@db_required
+def test_suicide_risk_in_joint_room_is_handled_openly_with_crisis_card_for_both(monkeypatch):
+    from app.db.database import Base, SessionLocal, engine
+    from app.db.models import Session, UserProfile
+    from app.therapy import engine as therapy_engine
+    from app.therapy import runtime
+
+    Base.metadata.drop_all(bind=engine)
+    Base.metadata.create_all(bind=engine)
+    try:
+        with SessionLocal() as db:
+            erin_id, matt_id, _, session_id = _joint_fixture(db)
+        recorder = ConnectedRecorder({erin_id, matt_id})
+        monkeypatch.setattr(runtime, "manager", recorder)
+        monkeypatch.setattr(runtime, "complete_text", _fake_complete(
+            "Matt, I want to stop on that. Are you thinking about ending your life? There are support options on your screen right now."
+        ))
+        rt = runtime.SessionRuntime(session_id)
+        rt.session_type = "joint"
+        risk = RiskAssessment(level="high", categories=["suicide_self_harm"], at_risk_person="Matt")
+
+        async def scenario():
+            with SessionLocal() as db:
+                request = therapy_engine.build_joint_request(db, db.get(Session, uuid.UUID(session_id)))
+            await rt._joint_protocol_reply(request, risk, seq=None, speaker_id=matt_id)
+            await _drain(rt)
+
+        asyncio.run(scenario())
+        cards = [(target, m) for target, m in recorder.events if m.get("type") == "safetyResources"]
+        assert {target for target, _ in cards} == {erin_id, matt_id}
+        assert all("988" in str(m) for _, m in cards)
+        with SessionLocal() as db:
+            assert db.get(Session, uuid.UUID(session_id)).status == "active"
+            matt_followup = db.get(UserProfile, uuid.UUID(matt_id)).data["safety"]["followup"]
+            erin_followup = db.get(UserProfile, uuid.UUID(erin_id)).data["safety"]["followup"]
+            assert matt_followup["categories"] == ["suicide_self_harm"]
+            assert erin_followup["kind"] == "joint_checkin"
+    finally:
+        Base.metadata.drop_all(bind=engine)
+
+
+@db_required
+def test_joint_floor_holds_for_the_partner_who_owns_the_move_then_replies(monkeypatch):
+    """Wiring: WebSocket handlers -> floor -> model -> control line stripped."""
+    from app.config.settings import settings
+    from app.db.database import Base, SessionLocal, engine
+    from app.db.models import Group, Message, Session, User, UserProfile
+    from app.therapy import floor as floor_mod
+    from app.therapy import runtime
+
+    Base.metadata.drop_all(bind=engine)
+    Base.metadata.create_all(bind=engine)
+    try:
+        with SessionLocal() as db:
+            erin = User(id=uuid.uuid4(), email="erin-floor@example.com", name="Erin")
+            matt = User(id=uuid.uuid4(), email="matt-floor@example.com", name="Matt")
+            db.add_all([erin, matt])
+            db.commit()
+            group = Group(id=uuid.uuid4(), partner1_id=erin.id, partner2_id=matt.id, status="active")
+            db.add(group)
+            for person in (erin, matt):
+                db.add(UserProfile(user_id=person.id, data={"intake": {"safety_screen": "no", "completed_at": "2026-12-01"}}))
+            session = Session(id=uuid.uuid4(), group_id=group.id, type="joint", status="active",
+                              created_by=erin.id, participants=[erin.id, matt.id])
+            db.add(session)
+            db.commit()
+            db.add(Message(id=uuid.uuid4(), session_id=session.id, sender_id="therapist", sender_name="Thirdwheel",
+                           content="Matt, what did you hear Erin say?", sequence_number=1))
+            db.commit()
+            erin_id, matt_id, session_id = str(erin.id), str(matt.id), str(session.id)
+
+        recorder = ConnectedRecorder({erin_id, matt_id})
+        monkeypatch.setattr(runtime, "manager", recorder)
+        monkeypatch.setattr(runtime, "complete_text", _fake_complete(
+            "[[next=Erin; expect=answer; len=medium]]\nErin, what's it like to hear Matt put it that way?"
+        ))
+        monkeypatch.setattr(settings, "SAFETY_CLASSIFIER_ENABLED", False)
+        monkeypatch.setattr(floor_mod, "QUIET_S", 0.05)
+        runtime._runtimes.clear()
+        runtime._recent_messages.clear()
+
+        async def scenario():
+            await runtime.handle_connect(session_id, erin_id)
+            rt = runtime.get_runtime(session_id)
+            rt.floor.on_guide_message("Matt, what did you hear Erin say?",
+                                      floor_mod.parse_control("[[next=Matt; expect=reflect; len=medium]]")[0], 0.0)
+            await runtime.handle_user_message(session_id, erin_id, {"content": "and he never listens", "clientMessageId": "e1"}, object())
+            await asyncio.sleep(0.3)
+            # Erin isn't the one being asked: no reply, a visible status instead.
+            assert not [m for _, m in recorder.events if m.get("type") == "message" and m.get("senderId") == "therapist"]
+            await runtime.handle_user_message(session_id, matt_id, {"content": "That she feels alone with the chores.", "clientMessageId": "m1"}, object())
+            assert await _wait_for(lambda: any(
+                m.get("type") == "message" and m.get("senderId") == "therapist" for _, m in recorder.events
+            ), timeout=5)
+            await _drain(rt)
+            rt.stop_floor()
+
+        asyncio.run(scenario())
+        statuses = [m.get("status") for _, m in recorder.events if m.get("type") == "floorStatus"]
+        assert "Giving Matt room to answer" in statuses
+        reply = next(m for _, m in recorder.events if m.get("type") == "message" and m.get("senderId") == "therapist")
+        assert reply["content"] == "Erin, what's it like to hear Matt put it that way?"
+        assert reply["senderName"] == "Thirdwheel"
     finally:
         Base.metadata.drop_all(bind=engine)

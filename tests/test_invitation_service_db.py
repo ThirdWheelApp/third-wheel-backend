@@ -193,6 +193,20 @@ def test_no_email_invite_flow_through_api(db_session):
         assert partner_groups.status_code == 200, partner_groups.text
         assert partner_groups.json()[0]["id"] == invite_payload["groupId"]
 
+        # Joint sessions open only once both partners have done their private intake.
+        closed = client.post(
+            "/api/sessions/",
+            json={"groupId": invite_payload["groupId"], "sessionType": "joint",
+                  "participants": [str(inviter_id), str(partner_id)]},
+        )
+        assert closed.status_code == 409 and closed.json()["detail"]["code"] == "joint_unavailable"
+        from app.db.models import UserProfile
+        for person in (inviter_id, partner_id):
+            db_session.add(UserProfile(user_id=uuid.UUID(str(person)), data={
+                "intake": {"safety_screen": "no", "completed_at": "2026-12-01T00:00:00"},
+            }))
+        db_session.commit()
+
         joint_response = client.post(
             "/api/sessions/",
             json={

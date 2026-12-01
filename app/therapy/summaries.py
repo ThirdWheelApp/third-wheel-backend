@@ -85,7 +85,7 @@ async def _summarize_private(db: DBSession, session: SessionModel, lines) -> Dic
         f"Relationship using the app together: {'yes' if in_relationship else 'no'}\n\n"
         f"Previous profile (JSON):\n{json.dumps(_public_profile_view(previous), ensure_ascii=False)}\n\n"
         f"Intake answers (JSON):\n{json.dumps(previous.get('intake') or {}, ensure_ascii=False)}\n\n"
-        f"Session transcript:\n{transcript.plain_transcript(lines, therapist_label='Counselor', limit=400)}"
+        f"Session transcript:\n{transcript.plain_transcript(lines, therapist_label='Thirdwheel', limit=400)}"
     )
     payload, _ = await complete_json(
         purpose="session_summary_private",
@@ -153,6 +153,25 @@ async def _summarize_private(db: DBSession, session: SessionModel, lines) -> Dic
 
 
 async def _summarize_joint(db: DBSession, session: SessionModel, lines) -> Dict[str, Any]:
+    if (session.current_context or {}).get("ended_reason") == "safety":
+        # Nothing about why it ended goes into shared memory or the recap both
+        # partners read (research/02 section 6.6); the shared profile is untouched.
+        db.add(SessionSummary(
+            session_id=session.id,
+            scope="joint",
+            group_id=session.group_id,
+            user_id=None,
+            data={
+                "title": "Joint session",
+                "summary": "This session ended early. Thirdwheel will check in with each of you privately.",
+                "takeaways": [],
+                "practices": [],
+                "next_time": "",
+            },
+            internal={},
+        ))
+        db.commit()
+        return {"status": "ok"}
     users = {u.id: u.name for u in db.query(User).filter(User.id.in_(session.participants)).all()}
     names = [users.get(p, "Partner") for p in session.participants]
     rp_row = db.query(RelationshipProfile).filter(RelationshipProfile.group_id == session.group_id).first()
@@ -161,7 +180,7 @@ async def _summarize_joint(db: DBSession, session: SessionModel, lines) -> Dict[
     prompt = (
         f"Partners: {', '.join(names)}\n\n"
         f"Previous shared profile (JSON):\n{json.dumps({k: previous.get(k) for k in RELATIONSHIP_KEYS if previous.get(k)}, ensure_ascii=False)}\n\n"
-        f"Session transcript:\n{transcript.plain_transcript(lines, therapist_label='Counselor', limit=400)}"
+        f"Session transcript:\n{transcript.plain_transcript(lines, therapist_label='Thirdwheel', limit=400)}"
     )
     payload, _ = await complete_json(
         purpose="session_summary_joint",

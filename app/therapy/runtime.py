@@ -36,9 +36,10 @@ from sqlalchemy import func
 
 from app.config.settings import settings
 from app.db.database import SessionLocal
-from app.db.models import LLMCall, Message, SafetyEvent, Session as SessionModel, User, UserProfile
+from app.db.models import Group, LLMCall, Message, SafetyEvent, Session as SessionModel, User, UserProfile
 from app.llm import LLMError, LLMResult, TextStream, complete_json, complete_text
-from app.therapy import engine, memory, prompts, transcript
+from app.therapy import engine, gate, memory, prompts, transcript
+from app.therapy import floor as floor_mod
 from app.therapy.safety import (
     CRISIS_FALLBACK_MESSAGE,
     RISK_LEVELS,
@@ -54,9 +55,9 @@ from app.websocket.manager import manager
 logger = get_logger(__name__)
 
 THERAPIST_ID = transcript.THERAPIST_SENDER_ID
-THERAPIST_NAME = "AI Therapist"
+THERAPIST_NAME = "Thirdwheel"
 MAX_MESSAGE_CHARS = 4000
-TYPING_FRESH_SECONDS = 8.0
+TYPING_FRESH_SECONDS = 20.0  # clients refresh 'typing' every 10 s while composing
 MAX_CONSECUTIVE_PASSES = 2
 # Interactive replies get a short deadline and one retry, so a stuck call
 # can't leave someone waiting; the turn then fails visibly with a retry.
@@ -72,6 +73,13 @@ REPLY_FAILED_TEXT = "I couldn't respond just now. Your message is saved; tap ret
 
 # Shown to both partners if every model call fails while a safety concern is
 # flagged in a joint session. Deliberately names no person and no category.
+# Shown openly to both partners in a joint session (research/02 section 6.4).
+OPEN_CRISIS_CATEGORIES = {"suicide_self_harm", "medical_emergency", "substance_crisis"}
+
+# Used if the model can't write the ending after something that can't be
+# worked on with both partners present.
+JOINT_WIND_DOWN_FALLBACK = "Let's stop here for today. I'll follow up with each of you separately."
+
 JOINT_SAFETY_FALLBACK_MESSAGE = (
     "I want to pause our conversation here. What matters most right now is that everyone is safe. "
     "I've shared some support options with each of you. If anyone is in immediate danger, "
@@ -188,6 +196,18 @@ def _queue_private_followup(user_id: str, risk: RiskAssessment) -> None:
     _update_safety_state(user_id, apply)
 
 
+def _queue_joint_checkin(user_id: str) -> None:
+    """
+    Same private check-in, same timing, for both partners after a joint
+    session ends early for safety. It carries no category and no card: the
+    private conversation asks; it doesn't tell (research/02 section 6.6).
+    """
+    def apply(safety: Dict[str, Any]) -> None:
+        safety["followup"] = {"kind": "joint_checkin", "created_at": datetime.utcnow().isoformat()}
+
+    _update_safety_state(user_id, apply)
+
+
 def _clear_private_followup(user_id: str) -> None:
     _update_safety_state(user_id, lambda safety: safety.pop("followup", None))
 
@@ -272,6 +292,12 @@ class SessionRuntime:
         self.followup_note: Optional[str] = None
         self.followup_user: Optional[str] = None
         self.card_sent_at: Dict[str, float] = {}
+        # Joint sessions: who holds the floor, and what the facilitator waits for.
+        self.floor: Optional[floor_mod.Floor] = None
+        self.floor_timer: Optional[asyncio.Task] = None
+        self.floor_status: Optional[str] = None
+        self.turn_trigger: Optional[str] = None
+        self.turn_directive: Optional[str] = None
 
     # -- task bookkeeping ---------------------------------------------------
 
@@ -427,7 +453,99 @@ class SessionRuntime:
         else:
             self.typing.pop(user_id, None)
 
+    # -- joint floor ----------------------------------------------------------
+
+    def ensure_floor(self) -> Optional[floor_mod.Floor]:
+        if self.session_type != "joint":
+            return None
+        if self.floor is None:
+            with SessionLocal() as db:
+                session = db.get(SessionModel, _uuid(self.session_id))
+                if not session:
+                    return None
+                ids = [str(p) for p in session.participants or []]
+                users = {
+                    str(u.id): u.name
+                    for u in db.query(User).filter(User.id.in_(session.participants or [])).all()
+                }
+                started = session.started_at or session.created_at or datetime.utcnow()
+                lines = engine.load_lines(db, session.id)
+            now = time.monotonic()
+            elapsed = max(0.0, (datetime.utcnow() - started).total_seconds())
+            fl = floor_mod.Floor(partners={pid: users.get(pid, "Partner") for pid in ids}, started_at=now - elapsed)
+            fl.on_presence(manager.connected_user_ids(self.session_id), now)
+            # After a restart: messages nobody answered yet still count.
+            pending = transcript.human_lines_since_last_therapist(lines)
+            fl.unanswered = len([l for l in pending if l.sequence_number > self.passed_through_seq])
+            if pending:
+                fl.last_sender = pending[-1].sender_id
+            fl.last_activity_at = now - 60.0
+            self.floor = fl
+        return self.floor
+
+    def evaluate_floor(self) -> None:
+        """Ask the floor what to do now; start a turn or wait and look again."""
+        fl = self.ensure_floor()
+        if fl is None:
+            return
+        if (self.turn_task and not self.turn_task.done()) or self.turn_lock.locked():
+            self.rerun = True
+            return
+        now = time.monotonic()
+        decision = floor_mod.decide(fl, now)
+        if decision.kind == "generate":
+            phase = floor_mod.session_phase(fl, now)
+            directive = decision.directive
+            if not directive and phase and not fl.closing_announced:
+                fl.closing_announced = True
+                directive = phase
+            self._cancel_floor_timer()
+            self.turn_trigger = decision.trigger
+            self.turn_directive = directive
+            self.spawn(self._set_floor_status(None))
+            self.turn_task = asyncio.create_task(self._run_turn_guarded())
+            return
+        self.spawn(self._set_floor_status(decision.status))
+        self._arm_floor_timer(decision.delay)
+
+    def _arm_floor_timer(self, delay: float) -> None:
+        self._cancel_floor_timer()
+        self.floor_timer = asyncio.create_task(self._floor_tick(delay))
+
+    def _cancel_floor_timer(self) -> None:
+        timer, self.floor_timer = self.floor_timer, None
+        if timer and not timer.done() and timer is not asyncio.current_task():
+            timer.cancel()
+
+    async def _floor_tick(self, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        self.floor_timer = None
+        if manager.connected_user_ids(self.session_id):
+            self.evaluate_floor()
+
+    async def _set_floor_status(self, status: Optional[str]) -> None:
+        """What both partners see while the facilitator deliberately holds back."""
+        if status == self.floor_status:
+            return
+        self.floor_status = status
+        await manager.broadcast(self.session_id, {"type": "floorStatus", "status": status})
+
+    def stop_floor(self) -> None:
+        self._cancel_floor_timer()
+
     def schedule_turn(self, immediate: bool = False) -> None:
+        if self.session_type == "joint":
+            fl = self.ensure_floor()
+            if fl is not None and immediate:
+                # "Retry" after a failed reply: the facilitator owes the next move.
+                fl.unanswered = max(fl.unanswered, 1)
+                fl.next_move = floor_mod.GUIDE
+                fl.last_activity_at = time.monotonic() - floor_mod.QUIET_S
+            self.evaluate_floor()
+            return
         now = time.monotonic()
         if self.first_pending_at is None:
             self.first_pending_at = now
@@ -476,12 +594,18 @@ class SessionRuntime:
                 raise
             except Exception:  # noqa: BLE001
                 logger.exception("turn_failed session=%s", self.session_id)
+                if self.floor is not None:
+                    # Don't loop on a failing model; the retry button re-opens the turn.
+                    self.floor.unanswered = 0
                 await self._send_reply_error()
             finally:
                 self.visible = False
                 self._release_reservation()
             await self._typing(False)
-        if self.rerun:
+        if self.session_type == "joint":
+            self.rerun = False
+            self.evaluate_floor()
+        elif self.rerun:
             self.rerun = False
             self.schedule_turn()
 
@@ -495,12 +619,18 @@ class SessionRuntime:
             self.session_type = session.type
             lines = engine.load_lines(db, session.id)
         pending = transcript.human_lines_since_last_therapist(lines)
+        if self.session_type == "joint":
+            # Lines the facilitator already passed on were already screened.
+            fresh = [l for l in pending if l.sequence_number > self.passed_through_seq]
+            if not fresh and self.turn_trigger in (None, "reply", "addressed"):
+                if self.floor is not None:
+                    self.floor.unanswered = 0
+                return
+            await self._joint_turn(fresh, lines)
+            return
         if not pending:
             return
-        if self.session_type == "joint":
-            await self._joint_turn(pending, lines)
-        else:
-            await self._private_turn(pending, lines)
+        await self._private_turn(pending, lines)
 
     def _assess(self, pending: List[transcript.ChatLine], lines: List[transcript.ChatLine]) -> asyncio.Task:
         earlier = [l for l in lines if l.sequence_number < pending[0].sequence_number] if pending else lines
@@ -740,29 +870,15 @@ class SessionRuntime:
 
     # -- joint --------------------------------------------------------------
 
-    async def _send_joint_resources(
-        self,
-        request: engine.ReplyRequest,
-        at_risk_id: Optional[str],
-        risk: RiskAssessment,
-    ) -> None:
-        """
-        Resources in a joint session, where partners may be side by side.
+    def _partner_names(self) -> Dict[str, str]:
+        fl = self.ensure_floor()
+        return dict(fl.partners) if fl else {}
 
-        - Danger from the other partner (interpersonal categories): everyone
-          gets the same neutral card now; the specific resources wait in the
-          at-risk person's private space with a gentle check-in.
-        - Self-directed risk (e.g. suicide) with a confidently identified
-          person: that person gets the specific card, the other a neutral one.
-        - Person not identified: neutral card for everyone, no follow-up.
-        """
-        partner_ids = [str(p["id"]) for p in (request.joint_context.partners if request.joint_context else [])]
-        specific_for = at_risk_id if (at_risk_id and not risk.interpersonal and risk.shows_resources) else None
-        for partner_id in partner_ids:
-            card = resource_card(risk) if partner_id == specific_for else generic_support_card()
-            await self._send_card(partner_id, card, durable=True)
-        if risk.interpersonal and at_risk_id:
-            _queue_private_followup(at_risk_id, risk)
+    def _session_state(self, trigger: str, directive: Optional[str]) -> Optional[str]:
+        fl = self.ensure_floor()
+        if fl is None:
+            return None
+        return engine.render_session_state(fl, time.monotonic(), trigger=trigger, directive=directive)
 
     def _resolve_partner(self, request: engine.ReplyRequest, name: str) -> Optional[str]:
         if not name or not request.joint_context:
@@ -771,63 +887,183 @@ class SessionRuntime:
         matches = [str(p["id"]) for p in request.joint_context.partners if p["name"].strip().lower() == lowered]
         return matches[0] if len(matches) == 1 else None
 
-    async def _joint_protocol_reply(self, request: engine.ReplyRequest, risk: RiskAssessment, *, seq: Optional[int], nudge: Optional[str] = None) -> None:
+    async def _end_joint_session(self, reason: str) -> None:
+        """
+        End the joint session now: "safety" (something that can't be worked on
+        with both present) or "heat" (it kept boiling over). Both partners see
+        an ordinary ending; the reason stays internal.
+        """
+        with SessionLocal() as db:
+            session = db.get(SessionModel, _uuid(self.session_id))
+            if not session or session.status != "active":
+                return
+            session.status = "ending"
+            session.ended_at = datetime.utcnow()
+            context = dict(session.current_context or {})
+            context["ended_reason"] = reason
+            session.current_context = context
+            db.commit()
+            participants = [str(p) for p in session.participants or []]
+            ended_at = session.ended_at.isoformat()
+            if session.group_id:
+                gate.add_hold(db, session.group_id, "safety" if reason == "safety" else "cooldown",
+                              source_session_id=session.id)
+        self.stop_floor()
+        await self._set_floor_status(None)
+        await manager.broadcast(self.session_id, {
+            "type": "sessionStatus", "sessionId": self.session_id, "status": "ending", "endedAt": ended_at,
+        })
+        if reason == "safety":
+            for partner_id in participants:
+                _queue_joint_checkin(partner_id)
+        self.spawn(self._process_ended())
+
+    async def _process_ended(self) -> None:
+        from app.services.session_service import SessionService
+
+        db = SessionLocal()
+        try:
+            result = await SessionService(db).process_ended_session(self.session_id)
+            status = (result or {}).get("status")
+            if status:
+                await manager.broadcast(self.session_id, {
+                    "type": "sessionStatus", "sessionId": self.session_id, "status": status,
+                })
+        except Exception:  # noqa: BLE001
+            logger.exception("joint_end_processing_failed session=%s", self.session_id)
+        finally:
+            db.close()
+
+    async def _joint_protocol_reply(
+        self,
+        request: engine.ReplyRequest,
+        risk: RiskAssessment,
+        *,
+        seq: Optional[int],
+        nudge: Optional[str] = None,
+        speaker_id: Optional[str] = None,
+    ) -> None:
+        """
+        Safety in the shared room (research/02 section 6.4):
+        - Suicide, self-harm, medical emergency: in the open, at once. Both get
+          the crisis card; the facilitator asks plainly.
+        - Partner violence, sexual coercion, threats, a child at risk: never
+          probed, named or resource-dropped in the room. Both get the same
+          neutral card, the session ends in an ordinary way, joint sessions
+          close for a while, and both get the same private check-in.
+        """
+        names = self._partner_names()
+        partner_ids = list(names) or [str(p["id"]) for p in (request.joint_context.partners if request.joint_context else [])]
         at_risk_id = self._resolve_partner(request, risk.at_risk_person)
-        # Only a confidently identified person gets a note in their profile.
-        await self._record_safety(at_risk_id, risk, note=bool(at_risk_id))
-        await self._send_joint_resources(request, at_risk_id, risk)
+        categories = set(risk.categories)
+        open_crisis = bool(categories & OPEN_CRISIS_CATEGORIES) or risk.level == "imminent"
+        interpersonal = bool(categories & gate.INTERPERSONAL)
+        await self._record_safety(at_risk_id, risk, note=bool(at_risk_id) and open_crisis)
+
+        directive: Optional[str] = None
+        end_reason: Optional[str] = None
+        fallback = JOINT_SAFETY_FALLBACK_MESSAGE
+        if open_crisis:
+            crisis = RiskAssessment(
+                level=risk.level,
+                categories=sorted(categories & OPEN_CRISIS_CATEGORIES) or ["suicide_self_harm"],
+                at_risk_person=risk.at_risk_person,
+            )
+            card = resource_card(crisis)
+            for partner_id in partner_ids:
+                await self._send_card(partner_id, card, durable=True)
+            person = at_risk_id or speaker_id
+            if risk.level == "imminent":
+                directive = "emergency"
+            else:
+                directive = f"crisis_self_harm:{names.get(person, '')}" if person else "crisis_self_harm"
+            if at_risk_id:
+                _queue_private_followup(at_risk_id, crisis)
+            for partner_id in partner_ids:
+                if partner_id != at_risk_id:
+                    _queue_joint_checkin(partner_id)
+            if interpersonal:
+                end_reason = "safety"      # e.g. suicide used as leverage
+        elif interpersonal:
+            for partner_id in partner_ids:
+                await self._send_card(partner_id, generic_support_card(), durable=True)
+            directive = "wind_down"
+            end_reason = "safety"
+            fallback = JOINT_WIND_DOWN_FALLBACK
+        else:
+            for partner_id in partner_ids:
+                await self._send_card(partner_id, generic_support_card(), durable=True)
+
+        state = self._session_state("safety", directive)
         with SessionLocal() as db:
             session = db.get(SessionModel, _uuid(self.session_id))
             request = engine.build_joint_request(
-                db, session, risk=risk, connected_ids=manager.connected_user_ids(self.session_id), nudge=nudge,
+                db, session, risk=None if directive else risk,
+                connected_ids=manager.connected_user_ids(self.session_id), nudge=nudge, state_block=state,
             )
-        # Joint message metadata is visible to both partners, so it never
-        # carries safety categories.
+        reply = None
+        control = None
         try:
             result = await complete_text(
                 purpose="crisis_reply", system=request.system, messages=request.messages,
                 max_tokens=JOINT_MAX_TOKENS, effort="medium",
                 timeout=REPLY_TIMEOUT_S, max_retries=REPLY_RETRIES,
             )
+            _log_call(self.session_id, result)
+            control, reply = floor_mod.parse_control(result.text)
         except LLMError:
-            await self._send_whole(JOINT_SAFETY_FALLBACK_MESSAGE, seq=seq)
-            return
-        _log_call(self.session_id, result)
-        _, reply = _strip_pass(result.text)
-        await self._send_whole(reply or JOINT_SAFETY_FALLBACK_MESSAGE, seq=seq)
+            reply = None
+        # Joint message metadata is visible to both partners: no categories in it.
+        saved = await self._send_whole(reply or fallback, seq=seq)
         self.consecutive_passes = 0
+        fl = self.ensure_floor()
+        if saved and fl is not None:
+            fl.on_guide_message(reply or fallback, control, time.monotonic())
+        if end_reason:
+            await self._end_joint_session(end_reason)
 
     async def _joint_turn(self, pending: List[transcript.ChatLine], lines: List[transcript.ChatLine]) -> None:
+        trigger = self.turn_trigger or "reply"
+        directive = self.turn_directive
+        self.turn_trigger = None
+        self.turn_directive = None
+        fl = self.ensure_floor()
         await self._typing(True)
-        risk_task = self._assess(pending, lines)
+        risk_task = self._assess(pending, lines) if pending else None
         connected = manager.connected_user_ids(self.session_id)
+        seen_until = time.monotonic()
+        state = self._session_state(trigger, directive)
         with SessionLocal() as db:
             session = db.get(SessionModel, _uuid(self.session_id))
-            request = engine.build_joint_request(db, session, connected_ids=connected)
+            request = engine.build_joint_request(db, session, connected_ids=connected, state_block=state)
         seq = await self._reserve_reply_seq()
         draft_task = asyncio.create_task(complete_text(
             purpose=request.purpose, system=request.system, messages=request.messages,
             max_tokens=JOINT_MAX_TOKENS, effort=settings.LLM_THERAPIST_EFFORT,
             timeout=REPLY_TIMEOUT_S, max_retries=REPLY_RETRIES,
         ))
+        speaker_id = pending[-1].sender_id if pending else None
 
         async def on_late(risk: RiskAssessment) -> None:
             async with self.turn_lock:
                 await self._typing(True)
-                await self._joint_protocol_reply(request, risk, seq=None, nudge=engine.LATE_SAFETY_NUDGE_JOINT)
+                await self._joint_protocol_reply(
+                    request, risk, seq=None, nudge=engine.LATE_SAFETY_NUDGE_JOINT, speaker_id=speaker_id,
+                )
                 await self._typing(False)
 
         try:
-            risk = await self._await_risk(risk_task, pending, on_late=on_late)
-            if risk.needs_protocol:
-                draft_task.cancel()
-                await self._joint_protocol_reply(request, risk, seq=seq)
-                return
+            if risk_task is not None:
+                risk = await self._await_risk(risk_task, pending, on_late=on_late)
+                if risk.needs_protocol:
+                    draft_task.cancel()
+                    await self._joint_protocol_reply(request, risk, seq=seq, speaker_id=speaker_id)
+                    return
             try:
                 result = await draft_task
             except LLMError:
-                fallback = keyword_screen(transcript.format_lines(pending))
-                if fallback.categories:
+                fallback = keyword_screen(transcript.format_lines(pending)) if pending else None
+                if fallback is not None and fallback.categories:
                     await self._crisis_fallback(None, fallback, private=False, seq=seq)
                     return
                 raise
@@ -835,33 +1071,44 @@ class SessionRuntime:
         finally:
             if not draft_task.done():
                 draft_task.cancel()
-            self._cancel_risk(risk_task)
+            if risk_task is not None:
+                self._cancel_risk(risk_task)
 
-        passed, reply = _strip_pass(result.text)
-        if passed:
-            if self.consecutive_passes < MAX_CONSECUTIVE_PASSES:
-                self.consecutive_passes += 1
-                self.passed_through_seq = max(line.sequence_number for line in pending)
-                logger.info("joint_pass session=%s consecutive=%s", self.session_id, self.consecutive_passes)
-                return
-            reply = await self._joint_regenerate(
-                "The partners have been talking for a while without you. Write a brief reply now; do not pass."
-            )
+        control, reply = floor_mod.parse_control(result.text)
+        if (control and control.passed) or not reply:
+            if directive and not directive.startswith(("start_closing", "suggest_ending")):
+                control, reply = await self._joint_regenerate(
+                    "A directive applies to this turn: write the message now. Do not pass.", trigger, directive,
+                )
             if not reply:
+                self.consecutive_passes += 1
+                if pending:
+                    self.passed_through_seq = max(self.passed_through_seq, max(l.sequence_number for l in pending))
+                if fl is not None:
+                    fl.on_pass(control, time.monotonic(), seen_until=seen_until)
+                logger.info("joint_pass session=%s trigger=%s consecutive=%s", self.session_id, trigger, self.consecutive_passes)
                 return
         elif result.stop_reason == "max_tokens":
             reply = _trim_to_sentence(reply)
 
         saved = await self._send_whole(reply, seq=seq)
         self.consecutive_passes = 0
-        if saved:
-            self.spawn(self._joint_post_turn())
+        if not saved:
+            return
+        if fl is not None:
+            fl.on_guide_message(reply, control, time.monotonic(), seen_until=seen_until)
+        if directive == "heat_end":
+            await self._end_joint_session("heat")
+            return
+        self.spawn(self._joint_post_turn())
 
-    async def _joint_regenerate(self, correction: str) -> Optional[str]:
+    async def _joint_regenerate(self, correction: str, trigger: str, directive: Optional[str]):
+        state = self._session_state(trigger, directive)
         with SessionLocal() as db:
             session = db.get(SessionModel, _uuid(self.session_id))
             request = engine.build_joint_request(
                 db, session, correction=correction, connected_ids=manager.connected_user_ids(self.session_id),
+                state_block=state,
             )
         try:
             result = await complete_text(
@@ -870,10 +1117,12 @@ class SessionRuntime:
                 timeout=REPLY_TIMEOUT_S, max_retries=REPLY_RETRIES,
             )
         except LLMError:
-            return None
+            return None, None
         _log_call(self.session_id, result)
-        passed, reply = _strip_pass(result.text)
-        return None if passed else reply
+        control, reply = floor_mod.parse_control(result.text)
+        if control and control.passed:
+            return control, None
+        return control, reply or None
 
     async def _joint_post_turn(self) -> None:
         """Background: propose tasks the couple is converging on; hint at wrap-up."""
@@ -893,7 +1142,7 @@ class SessionRuntime:
             prompt = (
                 f"Partners: {', '.join(names)}\n"
                 f"Existing tasks: {'; '.join(existing) or 'none'}\n\n"
-                f"Recent conversation (counselor = AI):\n{transcript.plain_transcript(lines, limit=14)}"
+                f"Recent conversation (Thirdwheel = the AI guide):\n{transcript.plain_transcript(lines, limit=14)}"
             )
             payload, result = await complete_json(
                 purpose="joint_post_turn",
@@ -1000,9 +1249,12 @@ class SessionRuntime:
                         timeout=REPLY_TIMEOUT_S, max_retries=REPLY_RETRIES,
                     )
                     _log_call(self.session_id, result)
-                    _, text = _strip_pass(result.text)
+                    control, text = floor_mod.parse_control(result.text)
                     if text:
-                        await self._send_whole(text, seq=seq, metadata={"kind": "opener"})
+                        saved = await self._send_whole(text, seq=seq, metadata={"kind": "opener"})
+                        fl = self.ensure_floor()
+                        if saved and fl is not None:
+                            fl.on_guide_message(text, control, time.monotonic())
             except LLMError:
                 logger.warning("opener_failed session=%s", self.session_id)
             except Exception:  # noqa: BLE001
@@ -1011,6 +1263,10 @@ class SessionRuntime:
                 self.visible = False
                 self._release_reservation()
                 await self._typing(False)
+        if self.session_type == "joint":
+            # Messages that arrived while the opener was being written.
+            self.rerun = False
+            self.evaluate_floor()
 
 
 # ---------------------------------------------------------------------------
@@ -1062,9 +1318,17 @@ async def handle_connect(session_id: str, user_id: str) -> None:
 
     await _deliver_pending_card(session_id, user_id)
 
+    if runtime.session_type == "joint":
+        await _connect_joint(runtime, session_id, user_id, session_active=session_active, has_messages=has_messages)
+        return
+
     if runtime.session_type == "private" and session_active:
         followup = _read_safety_state(user_id).get("followup")
-        if followup:
+        if followup and followup.get("kind") == "joint_checkin":
+            # Same check-in for both partners after a joint session ended early: no card, ask first.
+            runtime.followup_note = engine.JOINT_CHECKIN_FOLLOWUP_NOTE
+            runtime.followup_user = user_id
+        elif followup:
             card = resource_card(RiskAssessment(
                 level=followup.get("level") or "high",
                 categories=list(followup.get("categories") or []),
@@ -1083,6 +1347,42 @@ async def handle_connect(session_id: str, user_id: str) -> None:
         return
     runtime.opener_attempted = True
     runtime.spawn(runtime.run_opener(user_id))
+
+
+async def _connect_joint(
+    runtime: SessionRuntime, session_id: str, user_id: str, *, session_active: bool, has_messages: bool,
+) -> None:
+    if not session_active:
+        return
+    if not has_messages:
+        # The gate can close after a session was created (for example a
+        # private disclosure). Same neutral message for whoever arrives.
+        with SessionLocal() as db:
+            session = db.get(SessionModel, _uuid(session_id))
+            group = db.get(Group, session.group_id) if session and session.group_id else None
+            status = gate.check(db, group) if group else None
+        if status is not None and not status.open:
+            await manager.send_to_user_in_session(session_id, user_id, {
+                "type": "sessionStatus", "sessionId": session_id, "status": "unavailable",
+                "message": gate.CLOSED_MESSAGE,
+            })
+            return
+    fl = runtime.ensure_floor()
+    if fl is None:
+        return
+    fl.on_presence(manager.connected_user_ids(session_id), time.monotonic())
+    if not has_messages:
+        # Open only once both partners are here; until then both see who we're waiting for.
+        if settings.SESSION_OPENERS_ENABLED and len(fl.present) >= 2 and not runtime.opener_attempted:
+            runtime.opener_attempted = True
+            await runtime._set_floor_status(None)
+            runtime.spawn(runtime.run_opener(user_id))
+        elif len(fl.present) < 2:
+            absent = [pid for pid in fl.partners if pid not in fl.present]
+            await runtime._set_floor_status(f"Waiting for {fl.name(absent[0])}" if absent else None)
+        return
+    if not runtime.busy:
+        runtime.evaluate_floor()
 
 
 async def _resume_if_unanswered(runtime: SessionRuntime) -> None:
@@ -1115,7 +1415,15 @@ async def handle_disconnect(session_id: str, user_id: str, user_name: Optional[s
         await manager.broadcast_typing(session_id, user_id, False)
     if user_id not in manager.connected_user_ids(session_id):
         await broadcast_presence(session_id, user_id, user_name, False)
-    if runtime and not manager.connected_user_ids(session_id) and not runtime.busy:
+    connected = manager.connected_user_ids(session_id)
+    if runtime and runtime.floor is not None:
+        runtime.floor.on_presence(connected, time.monotonic())
+        if connected:
+            runtime.evaluate_floor()
+        else:
+            runtime.stop_floor()
+    if runtime and not connected and not runtime.busy:
+        runtime.stop_floor()
         _runtimes.pop(session_id, None)
 
 
@@ -1170,6 +1478,9 @@ async def handle_user_message(session_id: str, user_id: str, data: Dict[str, Any
     await manager.broadcast(session_id, {"type": "message", **saved}, exclude_websocket=websocket)
     await manager.send_personal_message({"type": "messageAck", "clientMessageId": client_message_id, **saved}, websocket)
     runtime.set_typing(user_id, False)
+    fl = runtime.ensure_floor()
+    if fl is not None:
+        fl.on_message(user_id, content, time.monotonic())
     runtime.schedule_turn()
 
 
@@ -1177,6 +1488,10 @@ async def handle_typing(session_id: str, user_id: str, is_typing: bool, user_nam
     runtime = get_runtime(session_id)
     runtime.set_typing(user_id, is_typing)
     await manager.broadcast_typing(session_id, user_id, is_typing, user_name)
+    fl = runtime.ensure_floor()
+    if fl is not None:
+        fl.on_typing(user_id, is_typing, time.monotonic())
+        runtime.evaluate_floor()
 
 
 async def handle_retry(session_id: str, user_id: str) -> None:

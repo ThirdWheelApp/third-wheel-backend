@@ -95,3 +95,29 @@ async def invite_user_by_email(
         result = response.json()
         logger.info(f"Supabase invite successful for {email}")
         return result
+
+
+async def delete_auth_user(user_id: str) -> bool:
+    """
+    Remove a person's sign-in from Supabase Auth (account deletion).
+
+    Returns True when Supabase confirms the user is gone (or was already
+    gone), False when admin access isn't configured or the call fails.
+    Never raises: the caller has already deleted the app data.
+    """
+    if not settings.SUPABASE_URL or not settings.SUPABASE_SERVICE_ROLE_KEY:
+        return False
+    headers = {
+        "apikey": settings.SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": f"Bearer {settings.SUPABASE_SERVICE_ROLE_KEY}",
+    }
+    url = f"{settings.SUPABASE_URL}/auth/v1/admin/users/{user_id}"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.delete(url, headers=headers)
+        if response.status_code in (200, 204, 404):
+            return True
+        logger.warning("supabase_auth_delete_failed status=%s", response.status_code)
+    except httpx.HTTPError as exc:
+        logger.warning("supabase_auth_delete_failed error=%s", type(exc).__name__)
+    return False

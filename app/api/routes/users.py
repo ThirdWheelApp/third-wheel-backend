@@ -11,7 +11,7 @@ from app.db.database import get_db
 from app.db.models import User
 from app.schemas.schemas import UserCreate, UserResponse, InvitePartnerRequest, InvitePartnerResponse
 from app.utils.auth import get_current_user, get_current_user_optional
-from app.utils.supabase_admin import invite_user_by_email, is_admin_configured
+from app.utils.supabase_admin import delete_auth_user, invite_user_by_email, is_admin_configured
 from app.utils.logger import get_logger
 from app.config.settings import settings
 from app.services.invitation_service import create_or_reuse_pending_relationship, normalize_email
@@ -213,6 +213,25 @@ async def get_current_user_profile(
     return response
 
 
+@router.patch("/me", response_model=UserResponse)
+async def update_my_profile(
+    payload: dict,
+    current_user_id: str = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Update the current user's display name (what the counselor and partner see)."""
+    name = " ".join(str((payload or {}).get("name") or "").split())
+    if not name or len(name) > 60:
+        raise HTTPException(status_code=422, detail="Please enter a name between 1 and 60 characters.")
+    user = db.query(User).filter(User.id == uuid.UUID(current_user_id)).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User profile not found. Please initialize your account.")
+    user.name = name
+    db.commit()
+    db.refresh(user)
+    return await get_current_user_profile(current_user_id=current_user_id, db=db)
+
+
 INTAKE_FIELDS = ("why_here", "relationship", "partner", "goals")
 SAFETY_SCREEN_VALUES = {"no", "sometimes", "yes", "skip"}
 
@@ -310,6 +329,83 @@ async def forget_my_memory(
     }
     db.commit()
     return {"forgotten": True, "removed": removed}
+
+
+@router.delete("/me")
+async def delete_my_account(
+    current_user_id: str = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Permanently delete the current user's account and data.
+
+    - Their private sessions, with messages, recaps, notes and safety records.
+    - Every relationship they belong to, with its joint sessions, practices and
+      shared memory: those transcripts contain their words. The partner's own
+      private sessions are detached first and kept.
+    - Their profile, notifications and the counselor's memory of them.
+    - Their sign-in, when the server has Supabase admin access.
+    """
+    from sqlalchemy import or_
+
+    from app.db.models import (
+        CheckIn,
+        Group,
+        LLMCall,
+        Session as SessionModel,
+        SessionSummary,
+    )
+
+    user_uuid = uuid.UUID(current_user_id)
+    user = db.query(User).filter(User.id == user_uuid).first()
+    if not user:
+        # Nothing left on our side; still try to remove the sign-in.
+        return {"deleted": True, "signInRemoved": await delete_auth_user(current_user_id)}
+
+    groups = db.query(Group).filter(
+        or_(Group.partner1_id == user_uuid, Group.partner2_id == user_uuid)
+    ).all()
+    group_ids = [group.id for group in groups]
+
+    if group_ids:
+        # The partner's private sessions and recaps belong to them.
+        db.query(SessionModel).filter(
+            SessionModel.group_id.in_(group_ids),
+            SessionModel.type == "private",
+            SessionModel.created_by != user_uuid,
+        ).update({SessionModel.group_id: None}, synchronize_session=False)
+        db.query(SessionSummary).filter(
+            SessionSummary.group_id.in_(group_ids),
+            SessionSummary.scope == "private",
+            or_(SessionSummary.user_id.is_(None), SessionSummary.user_id != user_uuid),
+        ).update({SessionSummary.group_id: None}, synchronize_session=False)
+
+    session_filter = SessionModel.created_by == user_uuid
+    if group_ids:
+        session_filter = or_(session_filter, SessionModel.group_id.in_(group_ids))
+    session_ids = [row[0] for row in db.query(SessionModel.id).filter(session_filter).all()]
+
+    if session_ids:
+        # Older call logs kept short prompt previews; remove them with the sessions.
+        db.query(LLMCall).filter(LLMCall.session_id.in_(session_ids)).delete(synchronize_session=False)
+        db.query(CheckIn).filter(CheckIn.created_from_session.in_(session_ids)).update(
+            {CheckIn.created_from_session: None}, synchronize_session=False
+        )
+        # Messages, notes, recaps and safety records go with their session.
+        db.query(SessionModel).filter(SessionModel.id.in_(session_ids)).delete(synchronize_session=False)
+
+    for group in groups:
+        db.delete(group)
+    db.flush()
+    db.query(User).filter(User.id == user_uuid).delete(synchronize_session=False)
+    db.commit()
+
+    sign_in_removed = await delete_auth_user(current_user_id)
+    logger.info(
+        "account_deleted sessions=%s relationships=%s sign_in_removed=%s",
+        len(session_ids), len(group_ids), sign_in_removed,
+    )
+    return {"deleted": True, "signInRemoved": sign_in_removed}
 
 
 @router.get("/{user_id}", response_model=UserResponse)

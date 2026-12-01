@@ -556,3 +556,20 @@ class Notification(Base):
         Index('idx_notifications_user', 'user_id', 'read'),
         Index('idx_notifications_created', 'user_id', 'created_at'),
     )
+
+
+class JointGateHold(Base):
+    """
+    Holds that keep a couple's joint sessions closed for a while (after a
+    safety ending, or a cooldown after a heated one). The reason is internal:
+    both partners only ever see one neutral "not open right now" message, and
+    nothing here is rendered into any prompt.
+    """
+    __tablename__ = "joint_gate_holds"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    group_id = Column(UUID(as_uuid=True), ForeignKey("groups.id", ondelete="CASCADE"), nullable=False, index=True)
+    reason = Column(String(50), nullable=False)  # 'safety' | 'cooldown'
+    closed_until = Column(DateTime, nullable=False)
+    source_session_id = Column(UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, default=func.now(), nullable=False)

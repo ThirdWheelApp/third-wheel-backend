@@ -135,6 +135,42 @@ async def notify_partner_joined_session(
         logger.warning(f"Failed to notify session creator {session.created_by}: {e}")
 
 
+def _parse_uuid_or_400(value: str) -> uuid.UUID:
+    try:
+        return uuid.UUID(value)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid session id")
+
+
+def _require_joint_gate_open(db: Session, group) -> None:
+    """Both partners get the same neutral answer whatever the reason (research/02 section 6.2)."""
+    from app.therapy import gate
+
+    status_ = gate.check(db, group)
+    if not status_.open:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "joint_unavailable", "message": gate.CLOSED_MESSAGE},
+        )
+
+
+@router.get("/joint-availability/{group_id}")
+async def joint_availability(
+    group_id: str,
+    current_user_id: str = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Whether this couple can start a joint session now. Identical for both partners."""
+    from app.therapy import gate
+
+    group = db.query(Group).filter(Group.id == _parse_uuid_or_400(group_id)).first()
+    me = uuid.UUID(current_user_id)
+    if not group or me not in {group.partner1_id, group.partner2_id}:
+        raise HTTPException(status_code=404, detail="Group not found")
+    status_ = gate.check(db, group)
+    return {"available": status_.open, "message": status_.message}
+
+
 @router.post("/", response_model=SessionResponse)
 async def create_session(
     session_data: SessionCreate,
@@ -190,6 +226,7 @@ async def create_session(
         elif group.status != "active" or not group.partner2_id:
             raise HTTPException(status_code=400, detail="Partner must accept the invite before joint sessions")
         else:
+            _require_joint_gate_open(db, group)
             partner_ids = {str(group.partner1_id), str(group.partner2_id)}
             if set(session_data.participants) != partner_ids:
                 session_data.participants = list(partner_ids)
@@ -309,6 +346,11 @@ async def join_session(
     """
     Join a scheduled joint session and activate the shared chat.
     """
+    existing = db.query(SessionModel).filter(SessionModel.id == _parse_uuid_or_400(session_id)).first()
+    if existing and existing.type == "joint" and existing.group_id:
+        group = db.query(Group).filter(Group.id == existing.group_id).first()
+        if group:
+            _require_joint_gate_open(db, group)
     service = SessionService(db)
     try:
         session = service.join_session(session_id, current_user_id)

@@ -24,14 +24,14 @@ _PRIVATE_REPLIES = [
 ]
 
 _JOINT_REPLIES = [
-    "{latest}, thank you for saying that so directly. {other}, before you respond, could you tell {latest} what you heard, in your own words?",
-    "I can see you both care about getting this right. {other}, what feels most important for {latest} to understand about your side right now?",
-    "Let's slow this down for a second. {latest}, what do you need from {other} in moments like this one?",
+    "[[next={other}; expect=reflect; len=medium]]\n{latest}, thank you for saying that so directly. {other}, before you respond, could you tell {latest} what you heard, in your own words?",
+    "[[next={other}; expect=answer; len=medium]]\n{other}, what feels most important for {latest} to understand about your side right now?",
+    "[[next={latest}; expect=answer; len=medium]]\nLet's slow this down for a second. {latest}, what do you need from {other} in moments like this one?",
 ]
 
 _OPENERS = {
     "private_opener": "Hi, it's good to see you. This is your space to think out loud. What's on your mind today?",
-    "joint_opener": "Welcome, both of you. I'm glad you're here together. To start, what would each of you like to get out of our time today?",
+    "joint_opener": "[[next=both; expect=answer; len=medium]]\nWelcome, both of you. I'm glad you're here together. To start, what would each of you like to get out of our time today?",
 }
 
 _CRISIS_KEYWORDS = (
@@ -74,7 +74,7 @@ def _reply_text(purpose: str, messages: List[Dict[str, Any]]) -> str:
         return (
             "I'm really glad you told me. I want to make sure you're safe right now. "
             "Are you thinking about ending your life, or about hurting yourself? "
-            "If you might act on these thoughts, please call or text 988, or call 911 if you're in immediate danger."
+            "There are support options on your screen right now, and if you're in immediate danger, please contact emergency services."
         )
     if purpose == "joint_reply":
         names = _speaker_names(latest) or ["Partner"]
