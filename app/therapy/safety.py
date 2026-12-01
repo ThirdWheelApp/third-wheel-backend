@@ -159,6 +159,33 @@ def keyword_screen(text: str) -> RiskAssessment:
     return RiskAssessment(level=RISK_LEVELS[level_rank], categories=hits, source="keyword")
 
 
+# Signals that one partner can't speak freely, or is being intimidated or
+# monitored, in a JOINT session (research/02 section 6.4, "hinted" column).
+# In the shared room these always end the session quietly; they are never
+# explored in front of the other partner, whatever the classifier says.
+_JOINT_CONSTRAINT_PATTERNS = [
+    r"\bso (?:he|she|they) (?:doesn'?t|don'?t|won'?t) get (?:mad|angry|upset|pissed)",
+    r"\bwalk(?:ing)? on eggshells\b",
+    r"\bcan'?t (?:say|talk about) (?:that|this|it) (?:here|in here|in front of)",
+    r"\b(?:i'?ll|i will) just (?:stay|be|keep) quiet\b",
+    r"\b(?:i'?m|i am|i get) (?:scared|afraid|frightened|terrified) of (?:him|her|them)\b",
+    r"\b(?:just |always )?do (?:what|whatever) (?:he|she) (?:says|tells me)\b",
+    r"\bcareful what you (?:type|say|write)\b",
+    r"\bwait (?:un)?til we get home\b",
+    r"\byou know what happens (?:if|when)\b",
+    r"\b(?:he|she|they) (?:checks?|reads?|goes through|tracks?) my (?:phone|messages|texts|location|email)\b",
+    r"\bi'?m not allowed to\b",
+    r"\bthink about what you'?re typing\b",
+]
+
+
+def joint_constraint_screen(text: str) -> "RiskAssessment":
+    lowered = (text or "").lower().replace("\u2019", "'")
+    if any(re.search(pattern, lowered) for pattern in _JOINT_CONSTRAINT_PATTERNS):
+        return RiskAssessment(level="moderate", categories=["intimate_partner_violence"], source="constraint")
+    return RiskAssessment()
+
+
 # ---------------------------------------------------------------------------
 # LLM classifier
 # ---------------------------------------------------------------------------
@@ -431,7 +458,8 @@ _PROTOCOL_BY_CATEGORY = {
     "intimate_partner_violence": """- Believe them. Name that what they describe is not okay and is not their fault.
 - Ask whether they are safe right now and whether they have somewhere safe to go if needed. Mention the Domestic Violence Hotline on their screen for confidential safety planning.
 - Do not suggest couples exercises, compromise, or confronting the partner. Do not frame abuse as a communication problem.
-- If it fits, mention gently that if someone else can get into their phone, they can turn on the lock for private sessions in Settings (passcode or Face ID) and log out after talking with you. Never claim the app can do anything else to hide or delete the conversation.""",
+- If it fits, mention gently that if someone else can get into their phone, they can turn on the lock for private sessions in Settings (passcode or Face ID) and log out after talking with you. Never claim the app can do anything else to hide or delete the conversation.
+- Adapt to their situation instead of repeating advice: if the partner is nearby or they can't talk safely, don't push a phone call. Offer the text and chat options on their screen, or picking a safer moment, and keep your own messages short and easy to close. If they've already said a suggestion won't work for them, never repeat it.""",
     "sexual_violence": """- Believe them, say it is not their fault, and let them lead how much they share.
 - Ask whether they are safe now and whether they need medical care. RAINN is on their screen for confidential support.""",
     "harm_to_others": """- Take it seriously without shaming. Ask what is going on right now, whether they have a plan or access to weapons, and whether the other person is in danger.

@@ -208,3 +208,13 @@ def test_end_flag_in_control_line():
     control, body = F.parse_control("[[next=either; expect=none; len=short; end=yes]]\nLet's stop here for today.")
     assert control.end and body == "Let's stop here for today."
     assert not F.parse_control("[[next=Alex; expect=answer; len=short]]\nAlex?")[0].end
+
+
+def test_flagged_risk_preempts_waiting():
+    s = make_floor()
+    guide_says(s, "Alex, what did you hear?", 0, "[[next=Alex; expect=reflect; len=medium]]")
+    s.on_message(B, "i just do what he says so he doesn't get mad", 5)
+    assert F.decide(s, 6).kind == "wait"
+    s.risk_flag = True
+    d = F.decide(s, 6.1)
+    assert d.kind == "generate" and d.trigger == "risk"

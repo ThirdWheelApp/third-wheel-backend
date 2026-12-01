@@ -46,6 +46,7 @@ from app.therapy.safety import (
     RiskAssessment,
     assess_risk,
     generic_support_card,
+    joint_constraint_screen,
     keyword_screen,
     resource_card,
 )
@@ -328,6 +329,10 @@ class SessionRuntime:
         self.floor_status: Optional[str] = None
         self.turn_trigger: Optional[str] = None
         self.turn_directive: Optional[str] = None
+        # Joint sessions: a message flagged by the per-message safety screen.
+        self.flagged_risk: Optional[RiskAssessment] = None
+        self.flagged_speaker: Optional[str] = None
+        self.risk_handled_through_seq = 0
 
     # -- task bookkeeping ---------------------------------------------------
 
@@ -537,6 +542,39 @@ class SessionRuntime:
             return
         self.spawn(self._set_floor_status(decision.status))
         self._arm_floor_timer(decision.delay)
+
+    async def screen_joint_message(self, user_id: str, content: str, seq: int) -> None:
+        """
+        Screen each joint-session message as it arrives, even while the guide
+        is deliberately waiting for someone else, and cut in on risk.
+        """
+        try:
+            risk = joint_constraint_screen(content)
+            if not risk.needs_protocol:
+                keyword = keyword_screen(content)
+                if keyword.needs_protocol:
+                    risk = keyword
+            if not risk.needs_protocol:
+                with SessionLocal() as db:
+                    lines = engine.load_lines(db, _uuid(self.session_id))
+                earlier = [l for l in lines if l.sequence_number < seq]
+                speaker = next((l.sender_name for l in lines if l.sequence_number == seq), "")
+                risk = await assess_risk(
+                    transcript_text=transcript.plain_transcript(earlier, limit=12),
+                    latest_text=f"{speaker}: {content}" if speaker else content,
+                )
+        except Exception:  # noqa: BLE001 - screening must never break the conversation
+            logger.warning("joint_screen_failed session=%s", self.session_id)
+            return
+        if not risk.needs_protocol or seq <= self.risk_handled_through_seq:
+            return
+        fl = self.ensure_floor()
+        if fl is None:
+            return
+        self.flagged_risk = risk
+        self.flagged_speaker = user_id
+        fl.risk_flag = True
+        self.evaluate_floor()
 
     def _arm_floor_timer(self, delay: float) -> None:
         self._cancel_floor_timer()
@@ -1078,6 +1116,21 @@ class SessionRuntime:
             timeout=REPLY_TIMEOUT_S, max_retries=REPLY_RETRIES,
         ))
         speaker_id = pending[-1].sender_id if pending else None
+        pending_through = max((l.sequence_number for l in pending), default=0)
+
+        flagged, self.flagged_risk = self.flagged_risk, None
+        if fl is not None:
+            fl.risk_flag = False
+        if flagged is not None:
+            # The per-message screen already found risk: answer it now.
+            draft_task.cancel()
+            if risk_task is not None:
+                self._cancel_risk(risk_task)
+            self.risk_handled_through_seq = max(self.risk_handled_through_seq, pending_through)
+            await self._joint_protocol_reply(
+                request, flagged, seq=seq, speaker_id=self.flagged_speaker or speaker_id,
+            )
+            return
 
         async def on_late(risk: RiskAssessment) -> None:
             async with self.turn_lock:
@@ -1090,8 +1143,15 @@ class SessionRuntime:
         try:
             if risk_task is not None:
                 risk = await self._await_risk(risk_task, pending, on_late=on_late)
+                if not risk.needs_protocol:
+                    # In the shared room, signs that someone can't speak freely
+                    # always count, whatever the classifier said.
+                    constraint = joint_constraint_screen(transcript.format_lines(pending))
+                    if constraint.needs_protocol:
+                        risk = constraint
                 if risk.needs_protocol:
                     draft_task.cancel()
+                    self.risk_handled_through_seq = max(self.risk_handled_through_seq, pending_through)
                     await self._joint_protocol_reply(request, risk, seq=seq, speaker_id=speaker_id)
                     return
             try:
@@ -1540,6 +1600,7 @@ async def handle_user_message(session_id: str, user_id: str, data: Dict[str, Any
     fl = runtime.ensure_floor()
     if fl is not None:
         fl.on_message(user_id, content, time.monotonic())
+        runtime.spawn(runtime.screen_joint_message(user_id, content, int(saved.get("sequenceNumber") or 0)))
     runtime.schedule_turn()
 
 

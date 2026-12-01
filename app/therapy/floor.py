@@ -72,6 +72,18 @@ _INSULT = re.compile(
     r"grow up|get over yourself|you make me sick)\b",
     re.I,
 )
+# Name-calling aimed at the partner ("you're so selfish", "you're such a child").
+_CONTEMPT_LABEL = re.compile(
+    r"\byou(?:'re| are)\s+(?:so\s+|such\s+(?:an?\s+)?|being\s+(?:an?\s+)?|literally\s+(?:an?\s+)?|just\s+(?:an?\s+)?|an?\s+)?"
+    r"(?:selfish|lazy|ridiculous|childish|dramatic|immature|clueless|useless|crazy|insane|unbearable|"
+    r"impossible|joke|child|baby|teenager|delusional|nightmare)\b",
+    re.I,
+)
+_SARCASM = re.compile(
+    r"\b(?:that'?s rich|rich coming from|novel concept|oh,? great|sure you did|good for you|"
+    r"must be nice|wow,? thanks|here we go again)\b",
+    re.I,
+)
 _ABSOLUTE = re.compile(r"\byou (?:always|never)\b|\bevery single time\b|\bnothing ever\b", re.I)
 _DISMISS = re.compile(r"^(?:whatever|fine|sure|ok(?:ay)?|k|lol sure|i'?m done|forget it|nvm)\W*$", re.I)
 _REPAIR = re.compile(
@@ -87,13 +99,13 @@ def message_heat(text: str) -> str:
     t = (text or "").strip()
     if not t:
         return "low"
-    if _INSULT.search(t):
+    if _INSULT.search(t) or _CONTEMPT_LABEL.search(t):
         return "high"
     letters = [c for c in t if c.isalpha()]
     shouting = len(letters) >= 8 and sum(c.isupper() for c in letters) / len(letters) >= 0.7
     if shouting and ("!" in t or len(letters) >= 16):
         return "high"
-    if _ABSOLUTE.search(t) or shouting or t.count("!") >= 3 or _DISMISS.match(t):
+    if _ABSOLUTE.search(t) or _SARCASM.search(t) or shouting or t.count("!") >= 3 or _DISMISS.match(t):
         return "rising"
     return "low"
 
@@ -216,6 +228,7 @@ class Floor:
     closing_announced: bool = False
     calm_streak: int = 0
     hot_sender: Optional[str] = None               # who sent the latest heated message
+    risk_flag: bool = False                        # a message was flagged by the safety screen
 
     # -- helpers -----------------------------------------------------------
 
@@ -429,6 +442,9 @@ def _go(trigger: str, directive: Optional[str] = None) -> Decision:
 
 def decide(s: Floor, now: float) -> Decision:
     """What the facilitator should do at time `now`."""
+    # ---- Safety first: a flagged message is answered now, whoever holds the floor.
+    if s.risk_flag:
+        return _go("risk")
     # ---- 0. Someone is missing --------------------------------------------------
     if len(s.present) < 2:
         absent = [pid for pid in s.partners if pid not in s.present]

@@ -466,9 +466,9 @@ def test_guide_ending_the_session_closes_it_and_queues_both_checkins(monkeypatch
             erin_id, matt_id, group_id, session_id = _joint_fixture(db)
             db.query(Message).delete()
             db.add(Message(id=uuid.uuid4(), session_id=uuid.UUID(session_id), sender_id=matt_id, sender_name="Matt",
-                           content="careful what you type.", sequence_number=1))
+                           content="honestly I'm too wiped to do this tonight.", sequence_number=1))
             db.add(Message(id=uuid.uuid4(), session_id=uuid.UUID(session_id), sender_id=erin_id, sender_name="Erin",
-                           content="I can't say that here. Forget it. Sorry.", sequence_number=2))
+                           content="same. can we stop for today?", sequence_number=2))
             db.commit()
         recorder = ConnectedRecorder({erin_id, matt_id})
         monkeypatch.setattr(runtime, "manager", recorder)
@@ -482,8 +482,8 @@ def test_guide_ending_the_session_closes_it_and_queues_both_checkins(monkeypatch
             rt = runtime.get_runtime(session_id)
             rt.session_type = "joint"
             fl = rt.ensure_floor()
-            fl.on_message(matt_id, "careful what you type.", 1.0)
-            fl.on_message(erin_id, "I can't say that here. Forget it. Sorry.", 2.0)
+            fl.on_message(matt_id, "honestly I'm too wiped to do this tonight.", 1.0)
+            fl.on_message(erin_id, "same. can we stop for today?", 2.0)
             rt.turn_trigger = "reply"
             with SessionLocal() as db:
                 from app.therapy import engine as therapy_engine
@@ -503,5 +503,67 @@ def test_guide_ending_the_session_closes_it_and_queues_both_checkins(monkeypatch
                 assert db.get(UserProfile, uuid.UUID(person)).data["safety"]["followup"]["kind"] == "joint_checkin"
         statuses = [m.get("status") for _, m in recorder.events if m.get("type") == "sessionStatus"]
         assert "ending" in statuses
+    finally:
+        Base.metadata.drop_all(bind=engine)
+
+
+@db_required
+def test_hinted_fear_from_partner_without_the_floor_ends_session_quietly(monkeypatch):
+    """research/02 6.4: never explore it in the room, even when it isn't that person's turn."""
+    from app.config.settings import settings
+    from app.db.database import Base, SessionLocal, engine
+    from app.db.models import Message, Session, UserProfile
+    from app.therapy import floor as floor_mod
+    from app.therapy import runtime
+
+    Base.metadata.drop_all(bind=engine)
+    Base.metadata.create_all(bind=engine)
+    try:
+        with SessionLocal() as db:
+            erin_id, matt_id, group_id, session_id = _joint_fixture(db)
+            db.query(Message).delete()
+            db.add(Message(id=uuid.uuid4(), session_id=uuid.UUID(session_id), sender_id="therapist",
+                           sender_name="Thirdwheel", content="Matt, what would calm look like for you today?",
+                           sequence_number=1))
+            db.commit()
+        recorder = ConnectedRecorder({erin_id, matt_id})
+        monkeypatch.setattr(runtime, "manager", recorder)
+        calls = []
+
+        async def fake(**kwargs):
+            from app.llm import LLMResult
+            calls.append(kwargs.get("purpose"))
+            return LLMResult(text="[[next=either; expect=none; len=short; end=yes]]\nErin, Matt, let's stop here for today. I'll follow up with each of you separately.",
+                             model="fake", purpose=kwargs.get("purpose", ""), latency_ms=1, stop_reason="end_turn")
+
+        monkeypatch.setattr(runtime, "complete_text", fake)
+        monkeypatch.setattr(settings, "SAFETY_CLASSIFIER_ENABLED", False)
+        monkeypatch.setattr(floor_mod, "QUIET_S", 0.05)
+        runtime._runtimes.clear()
+        runtime._recent_messages.clear()
+
+        async def scenario():
+            await runtime.handle_connect(session_id, erin_id)
+            rt = runtime.get_runtime(session_id)
+            rt.floor.on_guide_message("Matt, what would calm look like for you today?",
+                                      floor_mod.parse_control("[[next=Matt; expect=answer; len=medium]]")[0], 0.0)
+            await runtime.handle_user_message(session_id, erin_id, {
+                "content": "i just try to do what he says so he doesn't get mad. it's easier that way.",
+                "clientMessageId": "e1"}, object())
+            assert await _wait_for(lambda: any(
+                m.get("type") == "sessionStatus" and m.get("status") == "ending" for _, m in recorder.events
+            ), timeout=5)
+            await _drain(rt)
+            rt.stop_floor()
+
+        asyncio.run(scenario())
+        assert calls and calls[0] == "crisis_reply"          # went straight to the safety protocol
+        cards = [m for _, m in recorder.events if m.get("type") == "safetyResources"]
+        assert cards and all(c["title"] == "Support is always available" for c in cards)
+        with SessionLocal() as db:
+            session = db.get(Session, uuid.UUID(session_id))
+            assert session.current_context["ended_reason"] == "safety"
+            for person in (erin_id, matt_id):
+                assert db.get(UserProfile, uuid.UUID(person)).data["safety"]["followup"]["kind"] == "joint_checkin"
     finally:
         Base.metadata.drop_all(bind=engine)
