@@ -125,6 +125,7 @@ class Control:
     next: Optional[str] = None       # raw value: a name, "both", "either", "guide"
     expect: Optional[str] = None
     length: Optional[str] = None
+    end: bool = False                # the guide is ending the session for today
 
 
 _CONTROL_LINE = re.compile(r"^\s*\[\[(.*?)\]\]\s*", re.S)
@@ -172,6 +173,8 @@ def _parse_fields(raw: str, existing: Optional[Control]) -> Control:
             control.expect = value.lower()
         elif key == "len":
             control.length = value.lower()
+        elif key == "end":
+            control.end = value.strip().lower() in {"yes", "true", "1", "today"}
     return control
 
 

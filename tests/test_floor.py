@@ -202,3 +202,9 @@ def test_guide_without_control_line_infers_the_named_partner():
     s = make_floor()
     s.on_guide_message("Thanks, both. Sam, what was that like to hear?", None, 0)
     assert s.next_move == B
+
+
+def test_end_flag_in_control_line():
+    control, body = F.parse_control("[[next=either; expect=none; len=short; end=yes]]\nLet's stop here for today.")
+    assert control.end and body == "Let's stop here for today."
+    assert not F.parse_control("[[next=Alex; expect=answer; len=short]]\nAlex?")[0].end

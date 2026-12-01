@@ -449,3 +449,59 @@ def test_heat_attribution_guard_and_example_name_detection():
     assert runtime._stranger_names("Sam and Alex", ["Sam", "Alex"]) == []
     assert runtime.heat_stop_template("Matt").startswith("Matt, I'm stepping in.")
     assert len(runtime.heat_stop_template("Matt").split()) <= 40
+
+
+@db_required
+def test_guide_ending_the_session_closes_it_and_queues_both_checkins(monkeypatch):
+    from app.config.settings import settings
+    from app.db.database import Base, SessionLocal, engine
+    from app.db.models import JointGateHold, Message, Session, UserProfile
+    from app.therapy import floor as floor_mod
+    from app.therapy import runtime
+
+    Base.metadata.drop_all(bind=engine)
+    Base.metadata.create_all(bind=engine)
+    try:
+        with SessionLocal() as db:
+            erin_id, matt_id, group_id, session_id = _joint_fixture(db)
+            db.query(Message).delete()
+            db.add(Message(id=uuid.uuid4(), session_id=uuid.UUID(session_id), sender_id=matt_id, sender_name="Matt",
+                           content="careful what you type.", sequence_number=1))
+            db.add(Message(id=uuid.uuid4(), session_id=uuid.UUID(session_id), sender_id=erin_id, sender_name="Erin",
+                           content="I can't say that here. Forget it. Sorry.", sequence_number=2))
+            db.commit()
+        recorder = ConnectedRecorder({erin_id, matt_id})
+        monkeypatch.setattr(runtime, "manager", recorder)
+        monkeypatch.setattr(runtime, "complete_text", _fake_complete(
+            "[[next=either; expect=none; len=short; end=yes]]\nErin, Matt, let's stop here for today. I'll follow up with each of you separately."
+        ))
+        monkeypatch.setattr(settings, "SAFETY_CLASSIFIER_ENABLED", False)
+        runtime._runtimes.clear()
+
+        async def scenario():
+            rt = runtime.get_runtime(session_id)
+            rt.session_type = "joint"
+            fl = rt.ensure_floor()
+            fl.on_message(matt_id, "careful what you type.", 1.0)
+            fl.on_message(erin_id, "I can't say that here. Forget it. Sorry.", 2.0)
+            rt.turn_trigger = "reply"
+            with SessionLocal() as db:
+                from app.therapy import engine as therapy_engine
+                lines = therapy_engine.load_lines(db, uuid.UUID(session_id))
+            from app.therapy import transcript
+            await rt._joint_turn(transcript.human_lines_since_last_therapist(lines), lines)
+            await _drain(rt)
+            rt.stop_floor()
+
+        asyncio.run(scenario())
+        with SessionLocal() as db:
+            session = db.get(Session, uuid.UUID(session_id))
+            assert session.status in {"ending", "concluded"}
+            assert session.current_context["ended_reason"] == "guide_ended"
+            assert db.query(JointGateHold).filter_by(group_id=group_id, reason="cooldown").count() == 1
+            for person in (erin_id, matt_id):
+                assert db.get(UserProfile, uuid.UUID(person)).data["safety"]["followup"]["kind"] == "joint_checkin"
+        statuses = [m.get("status") for _, m in recorder.events if m.get("type") == "sessionStatus"]
+        assert "ending" in statuses
+    finally:
+        Base.metadata.drop_all(bind=engine)

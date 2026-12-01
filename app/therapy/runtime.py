@@ -923,8 +923,10 @@ class SessionRuntime:
     async def _end_joint_session(self, reason: str) -> None:
         """
         End the joint session now: "safety" (something that can't be worked on
-        with both present) or "heat" (it kept boiling over). Both partners see
-        an ordinary ending; the reason stays internal.
+        with both present), "heat" (it kept boiling over) or "guide_ended"
+        (the guide closed it). Both partners see an ordinary ending, get the
+        same private check-in, and joint sessions pause (30 days for safety,
+        24 hours otherwise). The reason stays internal.
         """
         with SessionLocal() as db:
             session = db.get(SessionModel, _uuid(self.session_id))
@@ -946,9 +948,9 @@ class SessionRuntime:
         await manager.broadcast(self.session_id, {
             "type": "sessionStatus", "sessionId": self.session_id, "status": "ending", "endedAt": ended_at,
         })
-        if reason == "safety":
-            for partner_id in participants:
-                _queue_joint_checkin(partner_id)
+        # Every early ending promises a separate follow-up; both get the same one.
+        for partner_id in participants:
+            _queue_joint_checkin(partner_id)
         self.spawn(self._process_ended())
 
     async def _process_ended(self) -> None:
@@ -1151,6 +1153,11 @@ class SessionRuntime:
             fl.on_guide_message(reply, control, time.monotonic(), seen_until=seen_until)
         if directive and directive.startswith("heat_end"):
             await self._end_joint_session("heat")
+            return
+        if control is not None and control.end:
+            # The guide closed the session and said it will follow up with each
+            # of them: make that true.
+            await self._end_joint_session("guide_ended")
             return
         self.spawn(self._joint_post_turn())
 

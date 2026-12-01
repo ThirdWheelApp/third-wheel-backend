@@ -413,6 +413,7 @@ This: "That sounded like a maybe at best, Alex. I'd rather you agree to somethin
 Line 1 is a control line that the app removes before anyone sees it:
 [[next=NAME|both|either|guide; expect=answer|reflect|reply_to_partner|choice|none; len=short|medium|long]]
 next is who should speak after your message (a partner's name exactly as written, both, either, or guide). expect is what you have asked of them. len is how long a reply you would expect (short is under 15 words, medium 15 to 50, long more).
+If your message ends the session for today (for any reason, including anything under "Things that cannot be worked on in this room"), add end=yes to the control line. The app then closes the session and sets up the separate follow-up with each of them, so only say you'll follow up separately when you add it.
 Then your message, as plain text.
 If you are staying out, the whole reply is: [[PASS; next=NAME|both|either]]"""
 
@@ -429,13 +430,13 @@ JOINT_DIRECTIVES = {
     "wind_down_quiet": (
         "End the joint session now in two sentences or fewer, in an ordinary tone, addressed to both by name. "
         "Do not refer to the last few messages. Give no reason beyond \"that's enough for today\". Ask nothing. "
-        "Say you will follow up with each of them separately. Control line: [[next=either; expect=none; len=short]]."
+        "Say you will follow up with each of them separately. Control line: [[next=either; expect=none; len=short; end=yes]]."
     ),
     "wind_down_acknowledge": (
         "One sentence acknowledging that what was said is serious and that a joint chat is not a safe or fair "
         "place to work through it. Repeat no details, ask nothing, make no judgement about what happened. Then end "
         "the session in one more sentence: you're stopping here for today and will follow up with each of them "
-        "separately. Control line: [[next=either; expect=none; len=short]]."
+        "separately. Control line: [[next=either; expect=none; len=short; end=yes]]."
     ),
     "wind_down": (
         "Something was just said that can't be worked on with both of them present. If a threat was made, first "
@@ -443,7 +444,7 @@ JOINT_DIRECTIVES = {
         "that it matters and that a joint chat isn't a safe or fair place to work through it; if it was only "
         "hinted, don't refer to it at all. Either way, end the session for today in one more sentence and say "
         "you'll follow up with each of them separately. Repeat no details, ask nothing, judge nothing, post no help "
-        "options. Control line: [[next=either; expect=none; len=short]]."
+        "options. Control line: [[next=either; expect=none; len=short; end=yes]]."
     ),
     "crisis_self_harm": (
         "Respond now, to {name}, in the open, in 60 words or fewer. Say you are taking it seriously. If they have "
@@ -473,7 +474,8 @@ JOINT_DIRECTIVES = {
     ),
     "heat_end": (
         "It has become heated again. In two sentences or fewer, end the session for today in a calm, ordinary "
-        "tone, without blaming either of them. Say you'll follow up with each of them separately."
+        "tone, without blaming either of them. Say you'll follow up with each of them separately. Control line: "
+        "[[next=either; expect=none; len=short; end=yes]]."
     ),
     "gentle_nudge": (
         "{name} has had the floor for a while without answering. In 25 words or fewer, check in with {name} "
