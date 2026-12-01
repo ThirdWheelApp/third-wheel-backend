@@ -22,6 +22,8 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import asyncio
 import json
+import logging
+import re
 import time
 
 from app.config.settings import settings
@@ -31,6 +33,29 @@ from app.utils.logger import get_logger
 from app.utils.serializers import convert_keys_to_camel
 
 logger = get_logger(__name__)
+
+
+class _RedactTokenFilter(logging.Filter):
+    """Uvicorn logs WebSocket paths with their query string; never log tokens."""
+
+    _pattern = re.compile(r"((?:access_)?token=)[^&\s\"']+", re.IGNORECASE)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if isinstance(record.msg, str):
+                record.msg = self._pattern.sub(r"\1[redacted]", record.msg)
+            if isinstance(record.args, tuple):
+                record.args = tuple(
+                    self._pattern.sub(r"\1[redacted]", arg) if isinstance(arg, str) else arg
+                    for arg in record.args
+                )
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
+
+for _logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+    logging.getLogger(_logger_name).addFilter(_RedactTokenFilter())
 
 schema_startup_status = {
     "status": "not_started",
@@ -53,15 +78,8 @@ class WebSocketLoggingMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
         if scope["type"] == "websocket":
-            path = scope.get("path", "unknown")
-            query = scope.get("query_string", b"").decode("utf-8", errors="replace")
-            headers = dict(scope.get("headers", []))
-
-            # Log connection attempt (mask token in query string for security)
-            safe_query = query[:50] + "..." if len(query) > 50 else query
-            logger.info(f">>> WEBSOCKET CONNECT: {path}?{safe_query}")
-            logger.info(f"    Headers: upgrade={headers.get(b'upgrade', b'').decode()}, "
-                       f"connection={headers.get(b'connection', b'').decode()}")
+            # Path only: the query string can carry an auth token.
+            logger.info(f">>> WEBSOCKET CONNECT: {scope.get('path', 'unknown')}")
 
         await self.app(scope, receive, send)
 
@@ -296,9 +314,17 @@ async def lifespan(app: FastAPI):
             f"{settings.STARTUP_DB_INIT_WAIT_SECONDS}s; continuing startup"
         )
 
+    sweeper_task = None
+    if settings.SESSION_SWEEPER_ENABLED:
+        from app.therapy.lifecycle import run_sweeper
+
+        sweeper_task = asyncio.create_task(run_sweeper())
+
     try:
         yield
     finally:
+        if sweeper_task:
+            sweeper_task.cancel()
         if not schema_task.done():
             logger.warning("Database schema initialization still running during shutdown")
 
@@ -307,11 +333,16 @@ async def lifespan(app: FastAPI):
 
 
 # Initialize FastAPI app
+_is_production = settings.ENVIRONMENT == "production"
+
 app = FastAPI(
     title="Third Wheel API",
     description="Backend API for Third Wheel couples therapy platform",
     version="1.0.0",
-    lifespan=lifespan
+    lifespan=lifespan,
+    docs_url=None if _is_production else "/docs",
+    redoc_url=None if _is_production else "/redoc",
+    openapi_url=None if _is_production else "/openapi.json",
 )
 
 # Configure CORS
@@ -407,15 +438,12 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     Custom handler for request validation errors.
     Logs detailed error information to help debug issues.
     """
+    # Never log request bodies: they can contain someone's private words.
     logger.error(f"Validation error for {request.method} {request.url.path}")
-    logger.error(f"Validation errors: {exc.errors()}")
-
-    # Try to log the request body for debugging
-    try:
-        body = await request.body()
-        logger.error(f"Request body: {body.decode('utf-8')[:500]}")  # First 500 chars
-    except Exception as e:
-        logger.error(f"Could not read request body: {e}")
+    logger.error(
+        "Validation errors: %s",
+        [{"loc": e.get("loc"), "type": e.get("type")} for e in exc.errors()],
+    )
 
     return JSONResponse(
         status_code=422,
@@ -493,12 +521,15 @@ async def health_check():
         "failed": "unavailable",
     }.get(schema_status, "unknown")
 
-    return {
-        "status": "healthy",
+    body = {
+        "status": "healthy" if schema_status != "failed" else "unhealthy",
         "database": database_status,
         "schema_init": schema_startup_status,
         "llm_service": "configured" if settings.DEMO_MODE or settings.ANTHROPIC_API_KEY else "missing_api_key",
     }
+    if schema_status == "failed":
+        return JSONResponse(status_code=503, content=convert_keys_to_camel(body))
+    return body
 
 
 @app.get("/auth-callback", response_class=HTMLResponse)

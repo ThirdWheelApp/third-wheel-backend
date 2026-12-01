@@ -1,0 +1,230 @@
+"""
+End-of-session processing: recap, long-term memory, redacted joint guidance.
+
+Private session  -> SessionSummary (visible to that person), UserProfile
+                    update, optional JointGuidanceContext (sanitized).
+Joint session    -> SessionSummary shared by both partners,
+                    RelationshipProfile update.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import datetime
+from typing import Any, Dict, Optional
+
+from sqlalchemy.orm import Session as DBSession
+
+from app.config.settings import settings
+from app.db.models import (
+    CheckIn,
+    SafetyEvent,
+    Group,
+    JointGuidanceContext,
+    RelationshipProfile,
+    Session as SessionModel,
+    SessionSummary,
+    User,
+    UserProfile,
+)
+from app.llm import LLMError, complete_json
+from app.services.privacy_boundary_service import PrivacyBoundaryService
+from app.therapy import engine, prompts, transcript
+from app.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+PROFILE_KEYS = ("summary", "goals", "themes", "what_helps", "people", "identity_notes")
+RELATIONSHIP_KEYS = ("summary", "patterns", "strengths", "agreements", "open_threads")
+
+
+def _public_profile_view(profile: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: profile.get(k) for k in PROFILE_KEYS if profile.get(k)}
+
+
+async def summarize_session(db: DBSession, session: SessionModel) -> Dict[str, Any]:
+    """Create the recap and memory updates for an ended session. Never raises."""
+    if db.query(SessionSummary).filter(SessionSummary.session_id == session.id).first():
+        return {"status": "exists"}
+    lines = engine.load_lines(db, session.id)
+    if not any(line.is_human for line in lines):
+        return {"status": "empty"}
+    try:
+        if session.type == "joint":
+            return await _summarize_joint(db, session, lines)
+        return await _summarize_private(db, session, lines)
+    except LLMError as exc:
+        logger.warning("session_summary_failed session=%s reason=%s", session.id, type(exc).__name__)
+        db.rollback()
+        return {"status": "failed"}
+    except Exception:  # noqa: BLE001
+        logger.exception("session_summary_crashed session=%s", session.id)
+        db.rollback()
+        return {"status": "failed"}
+
+
+async def _summarize_private(db: DBSession, session: SessionModel, lines) -> Dict[str, Any]:
+    user_uuid = session.participants[0]
+    user = db.query(User).filter(User.id == user_uuid).first()
+    profile_row = db.query(UserProfile).filter(UserProfile.user_id == user_uuid).first()
+    previous = dict(profile_row.data or {}) if profile_row else {}
+
+    partner_name = None
+    in_relationship = False
+    if session.group_id:
+        group = db.query(Group).filter(Group.id == session.group_id).first()
+        if group:
+            partner_id = group.partner2_id if group.partner1_id == user_uuid else group.partner1_id
+            partner = db.query(User).filter(User.id == partner_id).first() if partner_id else None
+            partner_name = partner.name if partner else None
+            in_relationship = bool(partner_id) and group.status == "active"
+
+    prompt = (
+        f"Client: {user.name if user else 'Client'}\n"
+        f"Partner: {partner_name or 'not connected in the app'}\n"
+        f"Relationship using the app together: {'yes' if in_relationship else 'no'}\n\n"
+        f"Previous profile (JSON):\n{json.dumps(_public_profile_view(previous), ensure_ascii=False)}\n\n"
+        f"Intake answers (JSON):\n{json.dumps(previous.get('intake') or {}, ensure_ascii=False)}\n\n"
+        f"Session transcript:\n{transcript.plain_transcript(lines, therapist_label='Counselor', limit=400)}"
+    )
+    payload, _ = await complete_json(
+        purpose="session_summary_private",
+        system=prompts.PRIVATE_SUMMARY_SYSTEM,
+        messages=[{"role": "user", "content": prompt}],
+        schema=prompts.PRIVATE_SUMMARY_SCHEMA,
+        model=settings.utility_model,
+        max_tokens=8000,
+        effort="medium",
+        timeout=120.0,
+    )
+
+    db.add(SessionSummary(
+        session_id=session.id,
+        scope="private",
+        group_id=session.group_id,
+        user_id=user_uuid,
+        data={
+            "title": payload.get("title", "").strip(),
+            "summary": payload.get("summary_for_user", "").strip(),
+            "takeaways": payload.get("takeaways") or [],
+            "practices": payload.get("practices") or [],
+            "next_time": payload.get("next_time", "").strip(),
+        },
+        internal={"therapist_note": payload.get("therapist_note", "").strip()},
+        created_at=datetime.utcnow(),
+    ))
+
+    updated = dict(previous)
+    new_profile = payload.get("profile") or {}
+    for key in PROFILE_KEYS:
+        if new_profile.get(key):
+            updated[key] = new_profile[key]
+    updated["updated_at"] = datetime.utcnow().isoformat()
+    if profile_row is None:
+        db.add(UserProfile(user_id=user_uuid, data=updated))
+    else:
+        profile_row.data = updated
+
+    guidance_saved = False
+    joint_guidance = payload.get("joint_guidance") or {}
+    # Anything touching safety never shapes joint sessions: for someone who
+    # disclosed fear of their partner, even "gentle" joint guidance can become
+    # pressure to disclose in front of that partner.
+    safety_flagged = db.query(SafetyEvent.id).filter(SafetyEvent.session_id == session.id).first() is not None
+    screen = (previous.get("intake") or {}).get("safety_screen")
+    if safety_flagged or screen in {"sometimes", "yes"}:
+        joint_guidance = {}
+    if in_relationship and joint_guidance.get("applicable") and joint_guidance.get("guidance", "").strip():
+        user_text = "\n".join(line.content for line in lines if line.is_human)
+        sanitized = PrivacyBoundaryService.sanitize_joint_guidance(
+            {"guidance": joint_guidance["guidance"].strip()},
+            source_contexts=[{"data": {"text": user_text}, "subject_user_id": str(user_uuid)}],
+        )
+        if sanitized.get("source") == "model_redacted":
+            db.add(JointGuidanceContext(
+                id=uuid.uuid4(),
+                group_id=session.group_id,
+                subject_user_id=user_uuid,
+                source_session_id=session.id,
+                data={**sanitized, "created_at": datetime.utcnow().isoformat(), "source_session_id": str(session.id)},
+                active=True,
+                created_at=datetime.utcnow(),
+            ))
+            guidance_saved = True
+        else:
+            logger.info("joint_guidance_discarded session=%s reason=privacy_check", session.id)
+
+    db.commit()
+    return {"status": "ok", "guidance_saved": guidance_saved}
+
+
+async def _summarize_joint(db: DBSession, session: SessionModel, lines) -> Dict[str, Any]:
+    users = {u.id: u.name for u in db.query(User).filter(User.id.in_(session.participants)).all()}
+    names = [users.get(p, "Partner") for p in session.participants]
+    rp_row = db.query(RelationshipProfile).filter(RelationshipProfile.group_id == session.group_id).first()
+    previous = dict(rp_row.data or {}) if rp_row else {}
+
+    prompt = (
+        f"Partners: {', '.join(names)}\n\n"
+        f"Previous shared profile (JSON):\n{json.dumps({k: previous.get(k) for k in RELATIONSHIP_KEYS if previous.get(k)}, ensure_ascii=False)}\n\n"
+        f"Session transcript:\n{transcript.plain_transcript(lines, therapist_label='Counselor', limit=400)}"
+    )
+    payload, _ = await complete_json(
+        purpose="session_summary_joint",
+        system=prompts.JOINT_SUMMARY_SYSTEM,
+        messages=[{"role": "user", "content": prompt}],
+        schema=prompts.JOINT_SUMMARY_SCHEMA,
+        model=settings.utility_model,
+        max_tokens=8000,
+        effort="medium",
+        timeout=120.0,
+    )
+
+    db.add(SessionSummary(
+        session_id=session.id,
+        scope="joint",
+        group_id=session.group_id,
+        user_id=None,
+        data={
+            "title": payload.get("title", "").strip(),
+            "summary": payload.get("shared_summary", "").strip(),
+            "takeaways": payload.get("takeaways") or [],
+            "practices": payload.get("practices") or [],
+            "next_time": payload.get("next_time", "").strip(),
+        },
+        internal={"therapist_note": payload.get("therapist_note", "").strip()},
+        created_at=datetime.utcnow(),
+    ))
+
+    updated = dict(previous)
+    new_profile = payload.get("relationship_profile") or {}
+    for key in RELATIONSHIP_KEYS:
+        if new_profile.get(key):
+            updated[key] = new_profile[key]
+    updated["updated_at"] = datetime.utcnow().isoformat()
+    if rp_row is None:
+        db.add(RelationshipProfile(group_id=session.group_id, data=updated))
+    else:
+        rp_row.data = updated
+    db.commit()
+    return {"status": "ok"}
+
+
+def has_undecided_tasks(db: DBSession, session: SessionModel) -> bool:
+    return (
+        db.query(CheckIn.id)
+        .filter(CheckIn.created_from_session == session.id, CheckIn.status == "proposed")
+        .first()
+        is not None
+    )
+
+
+def summary_payload(db: DBSession, session_id: uuid.UUID) -> Optional[Dict[str, Any]]:
+    row = db.query(SessionSummary).filter(SessionSummary.session_id == session_id).first()
+    if not row:
+        return None
+    data = dict(row.data or {})
+    data["scope"] = row.scope
+    data["createdAt"] = row.created_at.isoformat() if row.created_at else None
+    return data

@@ -136,9 +136,9 @@ class ConnectionManager:
             websocket: Target WebSocket connection
         """
         try:
-            logger.info(f"send_personal_message: Sending message type={message.get('type')}")
+            logger.debug(f"send_personal_message: Sending message type={message.get('type')}")
             await websocket.send_json(message)
-            logger.info(f"send_personal_message: Message sent successfully")
+            logger.debug("send_personal_message: Message sent successfully")
         except Exception as e:
             logger.error(f"send_personal_message: Error - {e}", exc_info=True)
 
@@ -161,7 +161,9 @@ class ConnectionManager:
 
         disconnected = []
 
-        for connection in self.active_connections[session_id]:
+        # Iterate over a copy: sends await, and connections can come and go
+        # meanwhile.
+        for connection in list(self.active_connections.get(session_id, [])):
             if connection == exclude_websocket:
                 continue
 
@@ -213,7 +215,8 @@ class ConnectionManager:
         self,
         session_id: str,
         user_id: str,
-        is_typing: bool
+        is_typing: bool,
+        user_name: Optional[str] = None,
     ):
         """
         Broadcast typing indicator to other users in session.
@@ -230,8 +233,44 @@ class ConnectionManager:
             'userId': user_id,
             'isTyping': is_typing
         }
+        if user_name:
+            message['userName'] = user_name
 
         await self.broadcast(session_id, message)
+
+    async def send_to_user_in_session(
+        self,
+        session_id: str,
+        user_id: str,
+        message: dict,
+    ) -> int:
+        """
+        Send a message only to one participant's connections in a session.
+
+        Used for content that must not be visible to the other partner, such
+        as crisis resources shown to the person who may be at risk.
+        """
+        targets = [
+            conn for conn in list(self.active_connections.get(session_id, []))
+            if self.connection_users.get(conn) == user_id
+        ]
+        delivered = 0
+        for conn in targets:
+            try:
+                await conn.send_json(message)
+                delivered += 1
+            except Exception as e:
+                logger.error(f"Error sending to user {user_id} in session {session_id}: {e}")
+                self.disconnect(session_id, conn)
+        return delivered
+
+    def connected_user_ids(self, session_id: str) -> Set[str]:
+        """User ids with at least one open connection to this session."""
+        return {
+            self.connection_users[conn]
+            for conn in list(self.active_connections.get(session_id, []))
+            if conn in self.connection_users
+        }
 
     def get_session_connections(self, session_id: str) -> List[WebSocket]:
         """Get all active connections for a session."""

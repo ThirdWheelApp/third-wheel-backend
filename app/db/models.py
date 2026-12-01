@@ -396,6 +396,96 @@ class CheckIn(Base):
     )
 
 
+class UserProfile(Base):
+    """
+    Longitudinal memory about one person, used only in that person's own
+    private sessions. Never sent to a joint-session prompt.
+
+    Exists for solo users too (no relationship yet), so individual work has
+    continuity from the first session.
+
+    data: {intake, summary, goals, themes, what_helps, people, identity,
+           safety, updated_at}
+    """
+    __tablename__ = "user_profiles"
+
+    user_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE", onupdate="CASCADE"),
+        primary_key=True,
+    )
+    data = Column(JSONB, nullable=False, default=dict)
+    created_at = Column(DateTime, default=func.now(), nullable=False)
+    updated_at = Column(DateTime, default=func.now(), onupdate=func.now(), nullable=False)
+
+
+class RelationshipProfile(Base):
+    """
+    Shared memory about a couple, built only from joint sessions (content
+    both partners heard). Safe to use in either partner's sessions.
+
+    data: {summary, patterns, strengths, agreements, open_threads, updated_at}
+    """
+    __tablename__ = "relationship_profiles"
+
+    group_id = Column(UUID(as_uuid=True), ForeignKey("groups.id", ondelete="CASCADE"), primary_key=True)
+    data = Column(JSONB, nullable=False, default=dict)
+    created_at = Column(DateTime, default=func.now(), nullable=False)
+    updated_at = Column(DateTime, default=func.now(), onupdate=func.now(), nullable=False)
+
+
+class SessionSummary(Base):
+    """
+    End-of-session recap.
+
+    ``data`` is user-facing (shown in session history): {title, summary,
+    takeaways, practices, next_time}. For joint sessions it is shared by both
+    partners. ``internal`` holds therapist-only continuity notes and is never
+    returned by the API.
+    """
+    __tablename__ = "session_summaries"
+
+    session_id = Column(UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE"), primary_key=True)
+    scope = Column(String(50), nullable=False)  # 'private' | 'joint'
+    group_id = Column(UUID(as_uuid=True), ForeignKey("groups.id", ondelete="CASCADE"), nullable=True)
+    user_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE", onupdate="CASCADE"),
+        nullable=True,
+    )
+    data = Column(JSONB, nullable=False, default=dict)
+    internal = Column(JSONB, nullable=True, default=dict)
+    created_at = Column(DateTime, default=func.now(), nullable=False)
+
+    __table_args__ = (
+        Index('idx_session_summaries_user', 'user_id', 'created_at'),
+        Index('idx_session_summaries_group', 'group_id', 'created_at'),
+    )
+
+
+class SafetyEvent(Base):
+    """
+    Minimal audit trail of safety-screen activations. Stores no message text.
+    """
+    __tablename__ = "safety_events"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    session_id = Column(UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=True)
+    user_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE", onupdate="CASCADE"),
+        nullable=True,
+    )
+    level = Column(String(20), nullable=False)
+    categories = Column(JSONB, nullable=False, default=list)
+    source = Column(String(40), nullable=True)
+    created_at = Column(DateTime, default=func.now(), nullable=False)
+
+    __table_args__ = (
+        Index('idx_safety_events_user', 'user_id', 'created_at'),
+    )
+
+
 class LLMCall(Base):
     """
     LLM API call logging model.

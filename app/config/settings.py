@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     # ==========================================
     DATABASE_URL: str
     DB_CONNECT_TIMEOUT_SECONDS: int = 10
+    # Echo SQL statements (with parameters) to the log. Never enable in
+    # production: parameters include people's messages.
+    DB_ECHO: bool = False
     STARTUP_DB_INIT_WAIT_SECONDS: int = 15
 
     # ==========================================
@@ -66,14 +69,62 @@ class Settings(BaseSettings):
     # ==========================================
     # LLM CONFIGURATION
     # ==========================================
-    # Model to use for LLM calls (Haiku is cheapest, Sonnet is smarter)
-    LLM_MODEL: str = "claude-haiku-4-5-20251001"
+    # Model for the therapist's voice (private and joint replies, openers).
+    LLM_MODEL: str = "claude-opus-5-5"
 
-    # Temperature for LLM responses (0-1, higher = more creative)
+    # Model for structured background work (session summaries, memory,
+    # task extraction). Defaults to LLM_MODEL when unset.
+    LLM_UTILITY_MODEL: Optional[str] = None
+
+    # Model for the per-message crisis/risk classifier. Defaults to the
+    # utility model when unset.
+    LLM_SAFETY_MODEL: Optional[str] = None
+
+    # Reasoning effort for therapist replies on models that support it.
+    # "low" keeps time-to-first-word near one second on Opus-class models.
+    LLM_THERAPIST_EFFORT: str = "low"
+
+    # Ask the API to re-run a refused request on a fallback model where the
+    # model supports server-side fallbacks.
+    LLM_ENABLE_REFUSAL_FALLBACKS: bool = True
+
+    # Legacy knob kept for env compatibility; current models do not accept
+    # sampling parameters, so it is no longer sent.
     LLM_TEMPERATURE: float = 0.7
 
     # Maximum tokens to generate per response
     MAX_TOKENS: int = 1024
+
+    # ==========================================
+    # CONVERSATION RUNTIME
+    # ==========================================
+    # Short pause before a private reply so a burst of messages is answered once.
+    PRIVATE_DEBOUNCE_SECONDS: float = 0.9
+    PRIVATE_MAX_WAIT_SECONDS: float = 12.0
+    # In joint sessions the facilitator waits a little longer and while a
+    # partner is typing, so it does not talk over the couple.
+    JOINT_DEBOUNCE_SECONDS: float = 3.0
+    JOINT_MAX_WAIT_SECONDS: float = 25.0
+    # Generate a welcome/continuity message when a session opens empty.
+    SESSION_OPENERS_ENABLED: bool = True
+    # End and summarize sessions nobody has touched for this long (people
+    # often close the app instead of pressing End).
+    SESSION_IDLE_END_MINUTES: int = 90
+    # Idle sessions older than this are closed without generating a recap.
+    SESSION_SUMMARY_MAX_AGE_DAYS: int = 14
+    SESSION_SWEEPER_ENABLED: bool = True
+    # Per-person message rate limit (messages per minute).
+    MESSAGE_RATE_LIMIT_PER_MINUTE: int = 30
+
+    # ==========================================
+    # SAFETY
+    # ==========================================
+    SAFETY_CLASSIFIER_ENABLED: bool = True
+    # How long a private reply is held (not shown) while the risk classifier
+    # runs. If the classifier is slower, the keyword screen decides.
+    SAFETY_HOLD_TIMEOUT_SECONDS: float = 6.0
+    # Region used to pick crisis resources when the user's region is unknown.
+    CRISIS_RESOURCES_REGION: str = "US"
 
     # ==========================================
     # AGENT CONFIGURATION
@@ -131,6 +182,19 @@ class Settings(BaseSettings):
         """Pydantic configuration"""
         env_file = ".env"
         case_sensitive = True
+        extra = "ignore"
+
+    @property
+    def therapist_model(self) -> str:
+        return self.LLM_MODEL
+
+    @property
+    def utility_model(self) -> str:
+        return self.LLM_UTILITY_MODEL or self.LLM_MODEL
+
+    @property
+    def safety_model(self) -> str:
+        return self.LLM_SAFETY_MODEL or self.utility_model
 
 
 # Global settings instance

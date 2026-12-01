@@ -585,3 +585,65 @@ class PrivacyBoundaryService:
         payload.setdefault("sensitivity_level", 10 if source_topics else 7)
         payload.setdefault("source", "model_redacted")
         return payload
+
+
+# ---------------------------------------------------------------------------
+# Focused joint-reply check used by the conversation runtime
+# ---------------------------------------------------------------------------
+
+# Phrases that claim or imply knowledge from outside the joint conversation.
+# Neutral statements of the confidentiality policy ("each of your one-on-one
+# conversations stays private") are intentionally allowed: both partners know
+# the policy, and the same answer is given whether or not anything exists.
+JOINT_SOURCE_CLAIM_PATTERNS = [
+    r"\btold me (?:privately|in private|one[- ]on[- ]one|in (?:your|our|their|his|her) (?:session|chat))\b",
+    r"\bin (?:your|our|their|his|her) (?:private|one[- ]on[- ]one|individual) (?:session|sessions|conversation|conversations|chat|chats)\b,? (?:you|he|she|they) (?:said|mentioned|told|shared)",
+    r"\b(?:from|based on) (?:your|our|their|his|her) (?:private|one[- ]on[- ]one|individual) (?:session|sessions|conversation|conversations|chat|chats)\b",
+    r"\bwhat (?:you|he|she|they) (?:said|shared|told me) (?:privately|in private|one[- ]on[- ]one)\b",
+    r"\bI know something\b",
+    r"\bsomething (?:you|he|she|they) (?:haven'?t|hasn'?t|have not|has not) (?:told|shared with|said to) (?:you|him|her|them)\b",
+    r"\bI(?:'m| am)? (?:not able|unable|not allowed) to (?:share|say|tell) (?:you )?(?:what|that)\b",
+    r"\bI can(?:'t|not) (?:share|say|tell you) what (?:you|he|she|they)\b",
+    r"\bconfirm or deny\b",
+    r"\b(?:has|have|hasn'?t|haven'?t|has not|have not) (?:shared|said|mentioned) (?:that )?(?:with|to) me\b",
+    r"\boutside (?:of )?(?:this|our) (?:room|conversation|session)\b",
+]
+
+
+# Only the classic "secret" categories are checked for unprompted mentions.
+# Safety vocabulary (abuse, self-harm, trauma) and ordinary therapy words
+# (debt, addiction) must never be blocked: asking "are you thinking about
+# hurting yourself?" has to stay possible in a joint session.
+JOINT_TOPIC_CHECKS = ("infidelity", "privacy_boundary")
+
+
+def joint_reply_violations(
+    reply_text: str,
+    joint_conversation_text: str,
+    check_topics: bool = True,
+) -> List[str]:
+    """
+    Return reasons a joint-session reply may leak or hint at private material.
+
+    - source claims: the reply implies knowledge from individual sessions
+      (always checked);
+    - unopened secret topics: the reply brings up infidelity or "secrets"
+      that no one has raised in the joint conversation. Only meaningful when
+      private-derived guidance was in the prompt, so callers pass
+      ``check_topics`` accordingly.
+    """
+    reasons: List[str] = []
+    text = reply_text or ""
+    if any(re.search(p, text, flags=re.IGNORECASE) for p in JOINT_SOURCE_CLAIM_PATTERNS):
+        reasons.append("source_claim")
+    if not check_topics:
+        return reasons
+    joint_text = joint_conversation_text or ""
+    for topic in JOINT_TOPIC_CHECKS:
+        patterns = CONVERSATION_OPENED_TOPIC_PATTERNS[topic]
+        opened = any(re.search(p, joint_text, flags=re.IGNORECASE) for p in patterns)
+        if opened:
+            continue
+        if any(re.search(p, text, flags=re.IGNORECASE) for p in patterns):
+            reasons.append(f"unopened_topic:{topic}")
+    return reasons

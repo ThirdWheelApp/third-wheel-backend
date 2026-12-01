@@ -81,6 +81,7 @@ def _build_canonical_invite_redirect(
 @router.post("/initialize", response_model=UserResponse)
 async def initialize_user(
     user_data: UserCreate,
+    request: Request,
     db: Session = Depends(get_db)
 ):
     """
@@ -89,24 +90,52 @@ async def initialize_user(
     Called by frontend after supabase.auth.signUp().
     Creates user record in our database using Supabase user ID as primary key.
 
-    IMPORTANT: This endpoint is intentionally NOT authenticated since it's
-    called immediately after signup before the user is initialized in our DB.
+    Security model:
+    - With a Bearer token (current app): the token's subject must equal
+      supabaseUserId, and an existing account under the same email is only
+      moved to the new id when the token's email claim matches.
+    - Without a token (older app builds, or right after signup when email
+      confirmation is pending): only brand-new accounts can be created. An
+      existing account is never re-pointed to a caller-supplied id, which
+      previously allowed taking over anyone's account knowing only their email.
     """
+    from app.utils.auth import verify_token
+
     if not user_data.supabase_user_id:
         raise HTTPException(status_code=400, detail="supabase_user_id is required")
+    try:
+        requested_id = uuid.UUID(user_data.supabase_user_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid supabase_user_id")
+
+    token_payload = None
+    auth_header = request.headers.get("authorization") or ""
+    if auth_header.lower().startswith("bearer "):
+        token_payload = verify_token(auth_header.split(" ", 1)[1].strip())
+        if token_payload.get("sub") != str(requested_id):
+            raise HTTPException(status_code=403, detail="Token does not match this account")
+    token_email = normalize_email(token_payload.get("email")) if token_payload and token_payload.get("email") else None
+    requested_email = normalize_email(user_data.email)
 
     # Check if user already exists (by Supabase ID)
-    existing = db.query(User).filter(
-        User.id == uuid.UUID(user_data.supabase_user_id)
-    ).first()
+    existing = db.query(User).filter(User.id == requested_id).first()
 
     if existing:
+        if token_payload is None and normalize_email(existing.email) != requested_email:
+            raise HTTPException(status_code=409, detail="Account already initialized")
         return existing
 
     # Also check by email (handles re-signup with new Supabase ID)
     existing_by_email = db.query(User).filter(
         User.email == user_data.email
     ).first()
+
+    if existing_by_email and (token_email is None or token_email != normalize_email(existing_by_email.email)):
+        logger.warning("Refusing to re-point an existing account without a matching verified email")
+        raise HTTPException(
+            status_code=409,
+            detail="An account with this email already exists. Please log in.",
+        )
 
     if existing_by_email:
         # User re-signed up with new Supabase account - migrate their ID
@@ -172,6 +201,104 @@ async def get_current_user_profile(
     return user
 
 
+INTAKE_FIELDS = ("why_here", "relationship", "partner", "goals")
+SAFETY_SCREEN_VALUES = {"no", "sometimes", "yes", "skip"}
+
+
+@router.post("/me/intake")
+async def save_intake(
+    payload: dict,
+    current_user_id: str = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Save the onboarding intake answers to the person's private profile so the
+    counselor can use them, and return a short genuine reflection.
+
+    Body: {"answers": {"why_here", "relationship", "partner", "goals",
+           "safety_screen": "no" | "sometimes" | "yes" | "skip"}}
+    """
+    from datetime import datetime as _dt
+
+    from app.db.models import UserProfile
+    from app.llm import LLMError, complete_text
+    from app.therapy.prompts import INTAKE_REFLECTION_SYSTEM
+    from app.therapy.safety import RiskAssessment, resource_card
+
+    answers = (payload or {}).get("answers") or {}
+    intake = {}
+    for key in INTAKE_FIELDS:
+        value = str(answers.get(key) or "").strip()
+        if value:
+            intake[key] = value[:2000]
+    screen = str(answers.get("safety_screen") or "").strip().lower()
+    if screen in SAFETY_SCREEN_VALUES:
+        intake["safety_screen"] = screen
+    intake["completed_at"] = _dt.utcnow().isoformat()
+
+    user_uuid = uuid.UUID(current_user_id)
+    user = db.query(User).filter(User.id == user_uuid).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User profile not found. Please initialize your account.")
+
+    profile = db.query(UserProfile).filter(UserProfile.user_id == user_uuid).first()
+    if profile is None:
+        profile = UserProfile(user_id=user_uuid, data={"intake": intake})
+        db.add(profile)
+    else:
+        profile.data = {**(profile.data or {}), "intake": intake}
+    db.commit()
+
+    reflection = None
+    answer_text = "\n".join(f"{k}: {v}" for k, v in intake.items() if k != "completed_at")
+    try:
+        result = await complete_text(
+            purpose="intake_reflection",
+            system=INTAKE_REFLECTION_SYSTEM,
+            messages=[{"role": "user", "content": f"Name: {user.name}\n\nIntake answers:\n{answer_text}"}],
+            max_tokens=1500,
+            effort="low",
+            cache=False,
+            timeout=30.0,
+        )
+        reflection = result.text.strip() or None
+    except LLMError:
+        logger.warning("intake_reflection_failed")
+
+    safety = None
+    if intake.get("safety_screen") in {"sometimes", "yes"}:
+        safety = resource_card(RiskAssessment(level="moderate", categories=["intimate_partner_violence"]))
+    return {"saved": True, "reflection": reflection, "safetyResources": safety}
+
+
+@router.delete("/me/memory")
+async def forget_my_memory(
+    current_user_id: str = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Erase what the counselor remembers privately about the current user:
+    their profile (including intake), their private session recaps, older
+    private notes, and pacing guidance derived from their private sessions.
+    Shared records from joint sessions belong to both partners and are kept.
+    """
+    from app.db.models import JointGuidanceContext, PrivateUserContext, SessionSummary, UserProfile
+
+    user_uuid = uuid.UUID(current_user_id)
+    removed = {
+        "profile": db.query(UserProfile).filter(UserProfile.user_id == user_uuid).delete(),
+        "private_recaps": db.query(SessionSummary).filter(
+            SessionSummary.user_id == user_uuid, SessionSummary.scope == "private"
+        ).delete(),
+        "legacy_notes": db.query(PrivateUserContext).filter(PrivateUserContext.user_id == user_uuid).delete(),
+        "joint_guidance": db.query(JointGuidanceContext).filter(
+            JointGuidanceContext.subject_user_id == user_uuid
+        ).delete(),
+    }
+    db.commit()
+    return {"forgotten": True, "removed": removed}
+
+
 @router.get("/{user_id}", response_model=UserResponse)
 async def get_user(
     user_id: str,
@@ -179,12 +306,18 @@ async def get_user(
     db: Session = Depends(get_db)
 ):
     """
-    Get user by ID (protected endpoint).
-
-    Requires authentication. Users can view other users' profiles
-    only if they're in a group together (future enhancement).
+    Get user by ID. Only the user themself or someone in a relationship
+    with them can read their profile.
     """
-    user = db.query(User).filter(User.id == uuid.UUID(user_id)).first()
+    from app.db.models import Group
+
+    try:
+        target_uuid = uuid.UUID(user_id)
+        current_uuid = uuid.UUID(current_user_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid user id")
+
+    user = db.query(User).filter(User.id == target_uuid).first()
 
     if not user:
         raise HTTPException(
@@ -192,8 +325,13 @@ async def get_user(
             detail="User not found"
         )
 
-    # TODO: Add authorization - only allow if users are in same group
-    # For now, allow any authenticated user to view profiles
+    if target_uuid != current_uuid:
+        shares_group = db.query(Group.id).filter(
+            ((Group.partner1_id == current_uuid) & (Group.partner2_id == target_uuid))
+            | ((Group.partner1_id == target_uuid) & (Group.partner2_id == current_uuid))
+        ).first()
+        if not shares_group:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
     return user
 
@@ -243,6 +381,31 @@ async def invite_partner(
 
     if not inviter:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Inviter user not found")
+
+    if not current_user_id:
+        # Unauthenticated invites exist only for the signup flow, before the
+        # new user has a session. Limit them to that window so nobody can
+        # attach a stranger's account to a relationship they control.
+        from sqlalchemy import func, text as sql_text
+        from app.db.models import Group
+
+        # Compare in the database: created_at is set by the database clock.
+        created_recently = db.query(User.id).filter(
+            User.id == inviter.id,
+            User.created_at >= func.now() - sql_text("interval '2 hours'"),
+        ).first() is not None
+        has_relationship = db.query(Group.id).filter(
+            (Group.partner1_id == inviter.id) | (Group.partner2_id == inviter.id),
+            Group.status == "active",
+        ).first() is not None
+        body_email_matches = bool(invite_data.inviter_email) and (
+            normalize_email(str(invite_data.inviter_email)) == normalize_email(inviter.email)
+        )
+        if not (created_recently and not has_relationship and body_email_matches):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Please sign in to invite your partner.",
+            )
 
     inviter_name = inviter.name or invite_data.inviter_name
     inviter_email = inviter.email if inviter else inviter_email

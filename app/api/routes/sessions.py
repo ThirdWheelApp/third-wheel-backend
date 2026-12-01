@@ -5,7 +5,7 @@ Session API Routes
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy.orm import Session
 from app.db.database import get_db, SessionLocal
-from app.db.models import Session as SessionModel, Message, Group, User
+from app.db.models import Session as SessionModel, Message, Group, User, SessionSummary
 from app.services.session_service import SessionService
 from app.services.notification_service import NotificationService, NotificationType
 from app.schemas.schemas import SessionCreate, SessionResponse
@@ -13,7 +13,6 @@ from app.utils.auth import get_current_user
 from app.utils.logger import get_logger
 from app.websocket.manager import manager
 from typing import List
-import asyncio
 import uuid
 
 logger = get_logger(__name__)
@@ -30,22 +29,47 @@ def _http_error_from_value_error(error: ValueError) -> HTTPException:
     return HTTPException(status_code=400, detail=detail)
 
 
-def process_session_end_background(session_id: str) -> None:
+async def process_session_end_background(session_id: str) -> None:
     """
-    Finish session extraction outside the HTTP request lifecycle.
+    Finish session processing (recap + memory) after the HTTP response.
 
-    This runs in Starlette's threadpool because it is a sync background task.
-    The service still exposes an async method, so use asyncio.run inside this
-    isolated thread.
+    Runs on the main event loop (Starlette awaits async background tasks), so
+    the shared async LLM client stays on the loop it was created on.
     """
     db = SessionLocal()
     try:
-        result = asyncio.run(SessionService(db).process_ended_session(session_id))
-        logger.info(f"Background session end processing completed: {result}")
+        result = await SessionService(db).process_ended_session(session_id)
+        logger.info(f"Background session end processing completed: status={result.get('status')}")
+        await manager.broadcast(
+            session_id,
+            {
+                "type": "sessionStatus",
+                "sessionId": session_id,
+                "status": result.get("status"),
+                "endedAt": result.get("ended_at"),
+            },
+        )
     except Exception as e:
         logger.error(f"Background session end processing failed for {session_id}: {e}", exc_info=True)
     finally:
         db.close()
+
+
+def _attach_summaries(db: Session, sessions: List[SessionModel]) -> List[dict]:
+    """Serialize sessions with their user-facing recap (if one exists)."""
+    ids = [s.id for s in sessions]
+    rows = db.query(SessionSummary).filter(SessionSummary.session_id.in_(ids)).all() if ids else []
+    by_id = {row.session_id: row for row in rows}
+    out = []
+    for s in sessions:
+        payload = SessionResponse.model_validate(s).model_dump(by_alias=True, mode="json")
+        row = by_id.get(s.id)
+        payload["summary"] = (
+            {**(row.data or {}), "scope": row.scope, "createdAt": row.created_at.isoformat() if row.created_at else None}
+            if row else None
+        )
+        out.append(payload)
+    return out
 
 
 async def notify_joint_session_invite(
@@ -197,7 +221,7 @@ async def create_session(
         )
 
 
-@router.get("/my", response_model=List[SessionResponse])
+@router.get("/my")
 async def get_my_sessions(
     session_type: str = None,
     status: str = None,
@@ -218,7 +242,7 @@ async def get_my_sessions(
         query = query.filter(SessionModel.status == status)
 
     sessions = query.order_by(SessionModel.created_at.desc()).all()
-    return sessions
+    return _attach_summaries(db, sessions)
 
 
 @router.post("/{session_id}/request-end")
@@ -295,34 +319,63 @@ async def join_session(
     return session
 
 
-@router.get("/{session_id}", response_model=SessionResponse)
+@router.get("/{session_id}")
 async def get_session(
     session_id: str,
     current_user_id: str = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """
-    Get session by ID.
+    Get session by ID, including its recap when one exists.
 
     Requires authentication. User must be a participant in the session.
     """
     service = SessionService(db)
-    session = service.get_session(session_id)
+    try:
+        session = service.get_session(session_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid session id")
 
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    # Authorization: User must be a participant in the session
-    # Convert current_user_id to UUID for comparison
-    current_user_uuid = uuid.UUID(current_user_id)
-
-    if current_user_uuid not in session.participants:
+    if uuid.UUID(current_user_id) not in session.participants:
         raise HTTPException(
             status_code=403,
             detail="Not authorized to access this session"
         )
 
-    return session
+    return _attach_summaries(db, [session])[0]
+
+
+@router.get("/{session_id}/summary")
+async def get_session_summary(
+    session_id: str,
+    current_user_id: str = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    The end-of-session recap (title, summary, takeaways, practices).
+
+    Returns {"status": "pending"} while it is still being written.
+    """
+    from app.therapy.summaries import summary_payload
+
+    try:
+        session_uuid = uuid.UUID(session_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid session id")
+    session = db.query(SessionModel).filter(SessionModel.id == session_uuid).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if uuid.UUID(current_user_id) not in session.participants:
+        raise HTTPException(status_code=403, detail="Not authorized to access this session")
+    payload = summary_payload(db, session_uuid)
+    if payload:
+        return {"status": "ready", "summary": payload}
+    if session.status in {"ending"}:
+        return {"status": "pending", "summary": None}
+    return {"status": "none", "summary": None}
 
 
 @router.get("/{session_id}/messages")

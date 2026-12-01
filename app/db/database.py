@@ -26,7 +26,7 @@ def _engine_connect_args() -> dict[str, Any]:
 # echo=True in development for SQL logging
 engine = create_engine(
     settings.DATABASE_URL,
-    echo=(settings.ENVIRONMENT == "development"),
+    echo=settings.DB_ECHO,  # opt-in: echoed parameters include message text
     pool_pre_ping=True,  # Verify connections before using
     pool_size=5,         # Connection pool size
     max_overflow=10,     # Max connections beyond pool_size

@@ -317,7 +317,20 @@ async def delete_group(
             detail="Not authorized to delete this group"
         )
 
-    logger.warning(f"User {current_user_id} deleting group {group_id} and all associated data")
+    logger.warning(f"User {current_user_id} deleting group {group_id}")
+    # Each partner's private sessions and private recaps belong to that
+    # person, not to the relationship. Detach them so deleting the
+    # relationship never destroys the other partner's private history.
+    from app.db.models import Session as SessionModel, SessionSummary
+
+    db.query(SessionModel).filter(
+        SessionModel.group_id == group_uuid, SessionModel.type == "private"
+    ).update({SessionModel.group_id: None}, synchronize_session=False)
+    db.query(SessionSummary).filter(
+        SessionSummary.group_id == group_uuid, SessionSummary.scope == "private"
+    ).update({SessionSummary.group_id: None}, synchronize_session=False)
+    db.commit()
+    db.expire(group)
     db.delete(group)
     db.commit()
 

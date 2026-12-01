@@ -1,19 +1,41 @@
 from app.services.privacy_boundary_service import PrivacyBoundaryService
 
 
-def test_joint_privacy_circuit_breaker_is_safe():
-    from app.services.chat_service import ChatService
+def test_runtime_fallback_reply_is_privacy_safe():
+    from app.services.privacy_boundary_service import joint_reply_violations
+    from app.therapy.runtime import JOINT_SAFETY_FALLBACK_MESSAGE, SessionRuntime
+    from app.therapy.transcript import ChatLine
 
-    response = ChatService._joint_privacy_circuit_breaker_response()
-    result = PrivacyBoundaryService.validate_joint_response(
-        response,
-        ["User has a gambling debt and cheated."],
-        joint_conversation_text="Jordan: I feel like something is wrong.",
+    fallback = SessionRuntime._safe_joint_fallback([ChatLine("u1", "Alex", "I just feel so far away from you")])
+    assert joint_reply_violations(fallback, "Alex: I just feel so far away from you") == []
+    assert joint_reply_violations(JOINT_SAFETY_FALLBACK_MESSAGE, "") == []
+
+
+def test_joint_reply_check_allows_neutral_confidentiality_policy():
+    from app.services.privacy_boundary_service import joint_reply_violations
+
+    reply = (
+        "Riley, each of your one-on-one conversations with me stays private, yours too. "
+        "If money has been on your mind, you could ask Casey directly."
     )
+    assert joint_reply_violations(reply, "Riley: did Casey tell you about the money stuff?") == []
 
-    assert result.ok
-    assert "what has been named here" not in response.lower()
-    assert "one small truth" not in response.lower()
+
+def test_joint_reply_check_flags_source_claims_and_unopened_topics():
+    from app.services.privacy_boundary_service import joint_reply_violations
+
+    assert "source_claim" in joint_reply_violations("Casey told me privately that it happened.", "")
+    assert "source_claim" in joint_reply_violations("I can't share what she said, but trust matters.", "")
+    assert "unopened_topic:infidelity" in joint_reply_violations(
+        "Sam, is there something about cheating you want to raise?", "Sam: I feel distant lately"
+    )
+    # Once a partner has named the topic in the joint conversation, the
+    # counselor may respond to it in their words.
+    assert joint_reply_violations(
+        "Sam, you said the cheating broke something in you.", "Sam: when you cheated it broke me"
+    ) == []
+    # Referring back to something said in this joint session is fine.
+    assert joint_reply_violations("Alex, you mentioned earlier that you felt alone.", "Alex: I feel alone") == []
 
 
 def test_cheating_context_generates_safe_joint_guidance():
@@ -351,128 +373,6 @@ def test_source_specific_matching_ignores_ordinary_process_words():
     )
 
     assert matches == []
-
-
-def test_repair_reason_labels_do_not_expose_sensitive_categories():
-    from app.services.chat_service import ChatService
-
-    labels = ChatService._safe_repair_reason_labels([
-        "response_mentions_private_infidelity",
-        "response_mentions_private_source_specifics",
-    ])
-
-    assert "infidelity" not in " ".join(labels)
-    assert labels == [
-        "response_crossed_privacy_boundary",
-        "response_used_unintroduced_specifics",
-    ]
-
-
-def test_privacy_guard_context_filter_keeps_sensitive_memory_only():
-    from app.services.chat_service import ChatService
-
-    assert ChatService._should_guard_private_context({
-        "text": "User likes direct check-ins after conflict.",
-        "secret_level": 2,
-        "tags": ["communication"],
-    }) is False
-    assert ChatService._should_guard_private_context({
-        "text": "User cheated and is afraid to disclose it.",
-        "secret_level": 5,
-        "tags": ["trust"],
-    }) is True
-    assert ChatService._should_guard_private_context({
-        "text": "User is carrying a major undisclosed concern.",
-        "secret_level": 9,
-        "tags": ["privacy"],
-    }) is True
-
-
-def test_semantic_privacy_arbiter_only_runs_for_source_specific_overlap():
-    from app.services.chat_service import ChatService
-
-    assert ChatService._privacy_failure_is_source_specific_only([
-        "response_mentions_private_source_specifics",
-    ])
-    assert not ChatService._privacy_failure_is_source_specific_only([
-        "response_mentions_private_source_specifics",
-        "response_contains_forbidden_private_language",
-    ])
-
-
-def test_semantic_privacy_arbiter_can_allow_broad_process_language():
-    from app.services.chat_service import ChatService
-
-    class FakeContent:
-        text = '{"safe": true, "reason": "broad process language only"}'
-
-    class FakeMessage:
-        content = [FakeContent()]
-
-    class FakeMessages:
-        def create(self, **kwargs):
-            self.kwargs = kwargs
-            return FakeMessage()
-
-    class FakeClient:
-        def __init__(self):
-            self.messages = FakeMessages()
-
-    service = object.__new__(ChatService)
-    service.client = FakeClient()
-    allowed = service._semantic_privacy_arbiter_allows(
-        response_text="Trust feels fragile, so name one thing that would help you feel safer.",
-        privacy_reasons=["response_mentions_private_source_specifics"],
-        private_contexts=[{
-            "subject_user_id": "alex-id",
-            "data": {
-                "text": "Alex has a private high-sensitivity issue affecting trust.",
-                "secret_level": 9,
-            },
-        }],
-        joint_conversation_text="Jordan: I feel distance and trust feels fragile.",
-        joint_conversation_by_user={"jordan-id": "I feel distance and trust feels fragile."},
-    )
-
-    assert allowed is True
-    assert "Private-only source contexts" in service.client.messages.kwargs["messages"][0]["content"]
-
-
-def test_low_signal_joint_response_detection_flags_static_boundary_filler():
-    from app.services.chat_service import ChatService
-
-    assert ChatService._is_low_signal_joint_response(
-        "Let's stay with what has been named here instead of guessing or filling in blanks."
-    )
-    assert ChatService._is_low_signal_joint_response(
-        "Let's continue without anyone needing to guess or fill in blanks."
-    )
-    assert not ChatService._is_low_signal_joint_response(
-        "Jordan, the distance you named needs a concrete response. Ask Alex for one observable change this week."
-    )
-
-
-def test_source_seeking_boundary_response_uses_live_names_and_stays_safe():
-    from app.services.chat_service import ChatService
-
-    messages = [
-        {"sender_id": "a", "sender_name": "Sam", "content": "I feel shut out."},
-        {"sender_id": "b", "sender_name": "Riley", "content": "Did Sam tell you outside this room?"},
-    ]
-    response = ChatService._source_seeking_boundary_response(messages)
-    result = PrivacyBoundaryService.validate_joint_response(
-        response,
-        ["Sam has a gambling debt."],
-        joint_conversation_text="Riley: Did Sam tell you outside this room?",
-        joint_conversation_by_user={"a": "I feel shut out.", "b": "Did Sam tell you outside this room?"},
-        public_terms={"sam", "riley"},
-    )
-
-    assert "Riley" in response
-    assert "Sam" in response
-    assert "Alex" not in response
-    assert "Jordan" not in response
-    assert result.ok
 
 
 def test_private_to_joint_guidance_prompt_omits_raw_infidelity_category():

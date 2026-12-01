@@ -7,8 +7,6 @@ Handles creation, ending, and conclusion of sessions.
 
 from sqlalchemy.orm import Session
 from app.db.models import Session as SessionModel, Message, CheckIn
-from app.services.context_service import ContextService
-from app.services.checkin_service import CheckInService
 from app.services.therapist_notes_service import TherapistNotesService
 from app.utils.logger import get_logger
 import uuid
@@ -40,8 +38,6 @@ class SessionService:
 
     def __init__(self, db: Session):
         self.db = db
-        self.context_service = ContextService(db)
-        self.checkin_service = CheckInService(db)
         self.notes_service = TherapistNotesService(db)
 
     def create_session(
@@ -233,7 +229,7 @@ class SessionService:
             session.ended_at = datetime.utcnow()
         self.db.commit()
 
-        if not process_post_session and session.group_id is not None:
+        if not process_post_session:
             return {
                 'session_id': str(session.id),
                 'status': session.status,
@@ -249,10 +245,12 @@ class SessionService:
         """
         Run post-session processing for a session already marked as ending.
 
-        This may perform LLM work and should usually run outside the request
-        path. Completion errors are logged and the session remains ended so the
-        user is not trapped in an active session.
+        Writes the AI recap and memory updates (see app.therapy.summaries).
+        Runs outside the request path. Failures are logged and the session
+        still concludes so nobody is trapped in an "ending" session.
         """
+        from app.therapy import summaries
+
         session = self.db.query(SessionModel).filter(
             SessionModel.id == uuid.UUID(session_id)
         ).first()
@@ -265,8 +263,6 @@ class SessionService:
                 'session_id': str(session.id),
                 'status': session.status,
                 'ended_at': session.ended_at.isoformat() if session.ended_at else None,
-                'contexts_extracted': 0,
-                'check_ins_proposed': 0,
                 'post_processing_required': False
             }
 
@@ -274,118 +270,34 @@ class SessionService:
             session.ended_at = datetime.utcnow()
             self.db.commit()
 
+        result = await summaries.summarize_session(self.db, session)
+
+        session = self.db.query(SessionModel).filter(
+            SessionModel.id == uuid.UUID(session_id)
+        ).first()
+        session.status = 'pending_actions' if summaries.has_undecided_tasks(self.db, session) else 'concluded'
+        self.db.commit()
+
         try:
-            # Skip context extraction and check-ins for solo private sessions
-            # (no relationship/partner yet)
-            if session.group_id is None:
-                session.status = 'concluded'
-                self.db.commit()
-                try:
-                    self.notes_service.create_summary_note(
-                        session_id=session_id,
-                        scope=session.type,
-                        summary_payload={
-                            "session_id": str(session.id),
-                            "contexts_extracted": 0,
-                            "checkins_proposed": 0,
-                            "ended_at": session.ended_at.isoformat() if session.ended_at else None
-                        }
-                    )
-                except Exception:
-                    pass
-                return {
-                    'session_id': str(session.id),
-                    'status': session.status,
-                    'ended_at': session.ended_at.isoformat() if session.ended_at else None,
-                    'contexts_extracted': 0,
-                    'check_ins_proposed': 0,
-                    'post_processing_required': False
+            self.notes_service.create_summary_note(
+                session_id=session_id,
+                scope=session.type,
+                summary_payload={
+                    "session_id": str(session.id),
+                    "summary_status": result.get("status"),
+                    "ended_at": session.ended_at.isoformat() if session.ended_at else None,
                 }
-
-            # Extract context from session
-            extracted_data = await self.context_service.extract_context_from_session(
-                session_id
             )
-
-            # Create check-ins from extracted data
-            check_ins = await self.checkin_service.create_checkins_from_extraction(
-                session_id,
-                str(session.group_id),
-                extracted_data.get('check_ins', [])
-            )
-
-            # Update session status
-            session.status = 'pending_actions' if check_ins else 'concluded'
-            self.db.commit()
-
-            try:
-                self.notes_service.create_summary_note(
-                    session_id=session_id,
-                    scope=session.type,
-                    summary_payload={
-                        "session_id": str(session.id),
-                        "contexts_extracted": len(extracted_data.get('user_a_contexts', [])) +
-                                            len(extracted_data.get('user_b_contexts', [])) +
-                                            len(extracted_data.get('group_contexts', [])),
-                        "checkins_proposed": len(check_ins),
-                        "ended_at": session.ended_at.isoformat() if session.ended_at else None
-                    }
-                )
-            except Exception:
-                # Summary note failures should not break session completion.
-                pass
-
-            return {
-                'session_id': str(session.id),
-                'status': session.status,
-                'ended_at': session.ended_at.isoformat() if session.ended_at else None,
-                'contexts_extracted': len(extracted_data.get('user_a_contexts', [])) +
-                                     len(extracted_data.get('user_b_contexts', [])) +
-                                     len(extracted_data.get('group_contexts', [])),
-                'check_ins_proposed': len(check_ins),
-                'post_processing_required': False
-            }
-
-        except Exception as e:
-            logger.error(f"Session end post-processing failed for {session_id}: {e}", exc_info=True)
+        except Exception:
             self.db.rollback()
-            session = self.db.query(SessionModel).filter(
-                SessionModel.id == uuid.UUID(session_id)
-            ).first()
-            if not session:
-                raise
 
-            # The user ended the session successfully; do not re-open it just
-            # because extraction failed.
-            session.status = 'concluded'
-            if not session.ended_at:
-                session.ended_at = datetime.utcnow()
-            self.db.commit()
-
-            try:
-                self.notes_service.create_summary_note(
-                    session_id=session_id,
-                    scope=session.type,
-                    summary_payload={
-                        "session_id": str(session.id),
-                        "contexts_extracted": 0,
-                        "checkins_proposed": 0,
-                        "ended_at": session.ended_at.isoformat() if session.ended_at else None,
-                        "post_processing_error": str(e)
-                    }
-                )
-            except Exception:
-                pass
-
-            return {
-                'session_id': str(session.id),
-                'status': session.status,
-                'ended_at': session.ended_at.isoformat() if session.ended_at else None,
-                'contexts_extracted': 0,
-                'check_ins_proposed': 0,
-                'post_processing_required': False,
-                'post_processing_error': str(e)
-            }
+        return {
+            'session_id': str(session.id),
+            'status': session.status,
+            'ended_at': session.ended_at.isoformat() if session.ended_at else None,
+            'summary_status': result.get("status"),
+            'post_processing_required': False
+        }
 
     def conclude_session(self, session_id: str):
         """
