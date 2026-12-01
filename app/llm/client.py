@@ -201,6 +201,14 @@ def _log_result(result: LLMResult) -> None:
 
 
 
+def _fallback_ready() -> bool:
+    return bool(
+        settings.LLM_FALLBACK_TO_OPENAI_COMPAT
+        and settings.OPENAI_COMPAT_BASE_URL
+        and settings.OPENAI_COMPAT_API_KEY
+    )
+
+
 def _openai_compatible() -> bool:
     return (settings.LLM_PROVIDER or "").strip().lower() in {"openai_compatible", "openai-compatible", "openai"}
 
@@ -269,6 +277,12 @@ async def complete_text(
             message = await client.messages.create(**params)
     except (anthropic.APIError, httpx.HTTPError) as exc:
         logger.warning("llm_call_failed purpose=%s model=%s error=%s", purpose, model, type(exc).__name__)
+        if _fallback_ready():
+            logger.warning("llm_fallback purpose=%s to=openai_compatible", purpose)
+            return await _compat_complete(
+                purpose=purpose, system=system, messages=messages, max_tokens=max_tokens,
+                timeout=max(timeout, 60.0), max_retries=1,
+            )
         raise LLMError(f"{purpose} failed: {type(exc).__name__}") from exc
 
     result = _result_from(message, model=model, purpose=purpose, started=started)
@@ -311,12 +325,17 @@ async def complete_json(
         client = _get_client().with_options(timeout=timeout, max_retries=max_retries)
         try:
             message = await client.messages.create(**params)
+            result = _result_from(message, model=model, purpose=purpose, started=started)
+            _log_result(result)
         except (anthropic.APIError, httpx.HTTPError) as exc:
             logger.warning("llm_call_failed purpose=%s model=%s error=%s", purpose, model, type(exc).__name__)
-            raise LLMError(f"{purpose} failed: {type(exc).__name__}") from exc
-
-        result = _result_from(message, model=model, purpose=purpose, started=started)
-        _log_result(result)
+            if not _fallback_ready():
+                raise LLMError(f"{purpose} failed: {type(exc).__name__}") from exc
+            logger.warning("llm_fallback purpose=%s to=openai_compatible", purpose)
+            result = await _compat_complete(
+                purpose=purpose, system=system, messages=messages, max_tokens=max_tokens,
+                timeout=max(timeout, 60.0), max_retries=1, schema=schema,
+            )
     if result.stop_reason == "refusal":
         raise LLMRefusal(f"{purpose} refused")
     try:
@@ -395,7 +414,21 @@ class TextStream:
             )
             return
 
-        if _openai_compatible():
+        use_compat = _openai_compatible()
+        if not use_compat and _fallback_ready():
+            # Try Anthropic first; if it fails before any text, switch below.
+            try:
+                async for chunk in self._run_anthropic():
+                    yield chunk
+                return
+            except LLMRefusal:
+                raise
+            except LLMError:
+                if self.text:
+                    raise
+                logger.warning("llm_fallback purpose=%s to=openai_compatible (stream)", self.purpose)
+                use_compat = True
+        if use_compat:
             from app.llm import openai_compat
 
             started = time.perf_counter()
@@ -423,6 +456,10 @@ class TextStream:
             _log_result(self.result)
             return
 
+        async for chunk in self._run_anthropic():
+            yield chunk
+
+    async def _run_anthropic(self) -> AsyncIterator[str]:
         params = _build_params(
             model=self.model, system=self.system, messages=self.messages,
             max_tokens=self.max_tokens, effort=self.effort, cache=self.cache,

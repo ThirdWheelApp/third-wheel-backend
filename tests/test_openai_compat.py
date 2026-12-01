@@ -42,3 +42,73 @@ def test_single_oversized_message_keeps_its_end():
 
 def test_think_blocks_are_removed():
     assert _THINK.sub("", "<think>plan</think>Hello") == "Hello"
+
+
+def _fallback_settings(monkeypatch):
+    from app.config.settings import settings
+
+    monkeypatch.setattr(settings, "DEMO_MODE", False)
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "anthropic")
+    monkeypatch.setattr(settings, "LLM_FALLBACK_TO_OPENAI_COMPAT", True)
+    monkeypatch.setattr(settings, "OPENAI_COMPAT_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setattr(settings, "OPENAI_COMPAT_API_KEY", "test-key")
+
+
+class _Broken:
+    """Anthropic client whose every call fails (outage or exhausted credits)."""
+
+    def with_options(self, **_):
+        return self
+
+    @property
+    def messages(self):
+        return self
+
+    @property
+    def beta(self):
+        return self
+
+    async def create(self, **_):
+        import httpx
+
+        raise httpx.ConnectError("down")
+
+    def stream(self, **_):
+        import httpx
+
+        raise httpx.ConnectError("down")
+
+
+def test_anthropic_failure_falls_back_for_text_json_and_streams(monkeypatch):
+    import asyncio
+
+    from app.llm import client, openai_compat
+
+    _fallback_settings(monkeypatch)
+    monkeypatch.setattr(client, "_get_client", lambda: _Broken())
+
+    async def fake_complete(**kwargs):
+        text = '{"ok": true}' if kwargs.get("schema") else "from the fallback"
+        return {"text": text, "stop_reason": "end_turn", "input_tokens": 5, "output_tokens": 3, "notes": {}}
+
+    async def fake_stream(**kwargs):
+        kwargs["final"]["stop_reason"] = "end_turn"
+        for piece in ("from ", "the ", "fallback"):
+            yield piece
+
+    monkeypatch.setattr(openai_compat, "complete", fake_complete)
+    monkeypatch.setattr(openai_compat, "stream", fake_stream)
+
+    async def scenario():
+        text = await client.complete_text(purpose="t", system="s", messages=[{"role": "user", "content": "hi"}])
+        payload, _ = await client.complete_json(
+            purpose="j", system="s", messages=[{"role": "user", "content": "hi"}], schema={"type": "object"},
+        )
+        stream = client.TextStream(purpose="s", system="s", messages=[{"role": "user", "content": "hi"}])
+        chunks = [c async for c in stream]
+        return text, payload, "".join(chunks), stream.result
+
+    text, payload, streamed, result = asyncio.run(scenario())
+    assert text.text == "from the fallback"
+    assert payload == {"ok": True}
+    assert streamed == "from the fallback" and result.stop_reason == "end_turn"

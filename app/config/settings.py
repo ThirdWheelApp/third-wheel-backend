@@ -81,6 +81,9 @@ class Settings(BaseSettings):
     OPENAI_COMPAT_MAX_OUTPUT_TOKENS: int = 2048
     OPENAI_COMPAT_MAX_CONCURRENCY: int = 2
     OPENAI_COMPAT_REASONING_EFFORT: Optional[str] = "none"
+    # With the Anthropic provider: if a call fails (outage, exhausted credits),
+    # retry it on the OPENAI_COMPAT_* endpoint so people still get a reply.
+    LLM_FALLBACK_TO_OPENAI_COMPAT: bool = False
     LLM_MODEL: str = "claude-opus-5-5"
 
     # Model for structured background work (session summaries, memory,
