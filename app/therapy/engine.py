@@ -79,8 +79,18 @@ def build_private_request(
                 messages.append({"role": "user", "content": nudge})
         purpose = "crisis_reply" if risk and risk.needs_protocol else "private_reply"
     extras = []
+    if not opener and lines:
+        started = next((l.timestamp for l in lines if getattr(l, "timestamp", None)), None)
+        if started is not None:
+            minutes = max(0, int((datetime.utcnow() - started).total_seconds() // 60))
+            note = f"<turn_context>\nThis conversation has run {minutes} minute(s)."
+            if minutes >= 45:
+                note += " It's running long: start heading toward a close."
+            extras.append(note + "\n</turn_context>")
     if risk and risk.needs_protocol:
-        extras.append(protocol_instructions(risk, joint=False, card_shown=card_shown))
+        extras.append(
+            "<safety_state>\n" + protocol_instructions(risk, joint=False, card_shown=card_shown) + "\n</safety_state>"
+        )
     if extra_note:
         extras.append(extra_note)
     extra = "\n\n".join(extras) if extras else None

@@ -95,6 +95,8 @@ class PrivateContext:
     legacy_notes: List[str] = field(default_factory=list)
     prior_private_sessions: int = 0
     days_since_last_session: Optional[int] = None
+    # "open", "closed", "closed_own_safety" (this person's own disclosure), or None (no partner)
+    joint_status: Optional[str] = None
 
 
 @dataclass
@@ -118,6 +120,19 @@ class JointContext:
 # ---------------------------------------------------------------------------
 # Loading
 # ---------------------------------------------------------------------------
+
+def _active_group_id(db: DBSession, user_id: uuid.UUID) -> Optional[uuid.UUID]:
+    group = (
+        db.query(Group)
+        .filter(
+            (Group.partner1_id == user_id) | (Group.partner2_id == user_id),
+            Group.status == "active",
+        )
+        .order_by(Group.updated_at.desc())
+        .first()
+    )
+    return group.id if group else None
+
 
 def _relationship_info(db: DBSession, group_id: Optional[uuid.UUID], user_id: Optional[uuid.UUID]) -> RelationshipInfo:
     info = RelationshipInfo(group_id=group_id)
@@ -180,7 +195,9 @@ def task_entries(db: DBSession, group_id: Optional[uuid.UUID], user_ids: List[uu
 def load_private_context(db: DBSession, session: SessionModel, user_id: str) -> PrivateContext:
     now = datetime.utcnow()
     user_uuid = _uuid(user_id)
-    group_uuid = session.group_id
+    # Private sessions started without a relationship attached still belong
+    # to this person's current relationship, if they have one.
+    group_uuid = session.group_id or _active_group_id(db, user_uuid)
     user = db.query(User).filter(User.id == user_uuid).first()
     relationship = _relationship_info(db, group_uuid, user_uuid)
 
@@ -240,7 +257,25 @@ def load_private_context(db: DBSession, session: SessionModel, user_id: str) -> 
         legacy_notes=legacy_notes,
         prior_private_sessions=len(previous_sessions),
         days_since_last_session=_days_ago(last_started, now),
+        joint_status=_joint_status(db, relationship, user_uuid),
     )
+
+
+def _joint_status(db: DBSession, relationship: "RelationshipInfo", user_uuid: uuid.UUID) -> Optional[str]:
+    if not relationship.group_id or not relationship.partner_connected:
+        return None
+    from app.db.models import Group
+    from app.therapy import gate
+
+    group = db.get(Group, relationship.group_id)
+    if not group:
+        return None
+    status = gate.check(db, group)
+    if status.open:
+        return "open"
+    if status.reason == "safety" and str(user_uuid) in (status.at_risk_user_ids or []):
+        return "closed_own_safety"
+    return "closed"
 
 
 def load_joint_context(db: DBSession, session: SessionModel) -> JointContext:
@@ -355,9 +390,21 @@ def render_private_context(ctx: PrivateContext) -> str:
             f"the last one was {_ago_phrase(ctx.days_since_last_session)}."
         )
 
+    if ctx.joint_status == "open":
+        lines.append("Joint sessions: open.")
+    elif ctx.joint_status == "closed":
+        lines.append("Joint sessions: not open right now. If asked, give only the general explanation.")
+    elif ctx.joint_status == "closed_own_safety":
+        lines.append(
+            "Joint sessions: closed because of what this person shared about feeling afraid of or unsafe with their "
+            "partner. Their partner only sees a general 'not open right now' message. If they ask, tell them the "
+            "truth gently as described in <safety>."
+        )
+    context_block = "<session_context>\n" + "\n".join(lines) + "\n</session_context>"
+
     profile = ctx.profile or {}
     intake = profile.get("intake") or {}
-    sections: List[str] = ["<client_context>", "\n".join(lines)]
+    sections: List[str] = ["<memory>"]
     if intake:
         intake_lines = []
         labels = {
@@ -419,8 +466,12 @@ def render_private_context(ctx: PrivateContext) -> str:
         sections.append("Practices the couple has agreed to in the app:\n" + _render_tasks(ctx.tasks))
     if ctx.legacy_notes and not ctx.private_summaries:
         sections.append("Older notes from earlier sessions:\n" + _bullets(ctx.legacy_notes, 8))
-    sections.append("</client_context>")
-    return "\n\n".join(sections)
+    if len(sections) == 1:
+        sections.append("Nothing yet: this is a new person.")
+    sections.append("</memory>")
+    from app.therapy.safety import crisis_resources_block
+
+    return "\n\n".join([crisis_resources_block(), "\n\n".join(sections), context_block])
 
 
 def render_joint_context(ctx: JointContext) -> str:

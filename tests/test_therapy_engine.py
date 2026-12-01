@@ -145,7 +145,7 @@ def db_session():
         eng.dispose()
 
 
-SECRET = "kissed my coworker Dana at the conference"
+SECRET = "kissed my coworker Dana Quillfeather at the Zanzibar conference"
 
 
 def _couple_with_private_secret(db):
@@ -215,11 +215,11 @@ def test_private_memory_reaches_only_its_owner(db_session):
     alex_text = _flatten(engine.build_private_request(db_session, alex_private, str(alex.id)))
     jordan_text = _flatten(engine.build_private_request(db_session, jordan_private, str(jordan.id)))
 
-    assert "Dana" in alex_text and "coworker" in alex_text
+    assert "Quillfeather" in alex_text and "Zanzibar" in alex_text
     for text in (joint_text, jordan_text):
         assert "Dana" not in text
         assert "kissed" not in text
-        assert "coworker" not in text
+        assert "Quillfeather" not in text and "Zanzibar" not in text
     # Shared memory flows to everyone; redacted guidance only to the joint prompt.
     assert "They want more time together." in joint_text and "They want more time together." in jordan_text
     assert "Keep the pace gentle" in joint_text

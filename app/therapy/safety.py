@@ -345,6 +345,29 @@ def resources_for(assessment: RiskAssessment) -> List[Dict[str, Any]]:
     return items
 
 
+def crisis_resources_block() -> str:
+    """
+    Verified contact details for the 1:1 guide to quote. The model may only
+    use numbers from here (never from memory); the app also shows them as cards.
+    """
+    def line(topic: str, key: str) -> str:
+        parts = [f"{r['label']}: {r['detail']}" for r in _US_RESOURCES.get(key, [])]
+        return f"- {topic}: " + "; ".join(parts)
+
+    lines = [
+        "- Immediate danger: call 911.",
+        line("Thoughts of suicide or self-harm", "suicide_self_harm"),
+        line("Afraid of a partner, or being hurt or controlled by one", "intimate_partner_violence"),
+        "- Worried about your own behavior toward a partner: the National Domestic Violence Hotline (1-800-799-7233) "
+        "also talks with people who want to stop hurting or controlling a partner.",
+        line("Sexual assault", "sexual_violence"),
+        line("A child at risk", "child_safety"),
+        line("Overdose, poisoning or substance use", "substance_crisis"),
+        f"- Outside the United States: {_INTERNATIONAL['detail']}",
+    ]
+    return '<crisis_resources country="US">\n' + "\n".join(lines) + "\n</crisis_resources>"
+
+
 def resource_card(assessment: RiskAssessment) -> Dict[str, Any]:
     """Payload for the client-side safety card (shown only to the at-risk person)."""
     if "intimate_partner_violence" in assessment.categories:

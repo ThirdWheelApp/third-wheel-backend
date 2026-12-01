@@ -69,10 +69,13 @@ async def _summarize_private(db: DBSession, session: SessionModel, lines) -> Dic
     profile_row = db.query(UserProfile).filter(UserProfile.user_id == user_uuid).first()
     previous = dict(profile_row.data or {}) if profile_row else {}
 
+    from app.therapy.memory import _active_group_id
+
     partner_name = None
     in_relationship = False
-    if session.group_id:
-        group = db.query(Group).filter(Group.id == session.group_id).first()
+    group_id = session.group_id or _active_group_id(db, user_uuid)
+    if group_id:
+        group = db.query(Group).filter(Group.id == group_id).first()
         if group:
             partner_id = group.partner2_id if group.partner1_id == user_uuid else group.partner1_id
             partner = db.query(User).filter(User.id == partner_id).first() if partner_id else None
@@ -134,7 +137,7 @@ async def _summarize_private(db: DBSession, session: SessionModel, lines) -> Dic
     if in_relationship and wants_gentle and not safety_flagged and screen not in {"sometimes", "yes"}:
         db.add(JointGuidanceContext(
             id=uuid.uuid4(),
-            group_id=session.group_id,
+            group_id=group_id,
             subject_user_id=user_uuid,
             source_session_id=session.id,
             data={

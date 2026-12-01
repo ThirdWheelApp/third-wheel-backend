@@ -12,6 +12,8 @@ from turn to turn and prompt caching keeps working.
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import re
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional
@@ -34,6 +36,7 @@ class ChatLine:
     content: str
     sequence_number: int = 0
     message_type: str = "message"
+    timestamp: Optional[datetime] = None
 
     @property
     def is_therapist(self) -> bool:
@@ -54,6 +57,7 @@ def lines_from_models(messages: Iterable) -> List[ChatLine]:
                 content=m.content or "",
                 sequence_number=m.sequence_number or 0,
                 message_type=getattr(m, "message_type", None) or "message",
+                timestamp=getattr(m, "timestamp", None),
             )
         )
     return lines
