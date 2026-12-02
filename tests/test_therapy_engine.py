@@ -303,3 +303,57 @@ def test_after_memory_erase_the_opener_does_not_pretend_to_remember(db_session):
     context = _flatten(request)
     assert "earlier private session(s)" not in context
     assert "you have no notes from those conversations" in context
+
+
+# ---------------------------------------------------------------------------
+# Re-test round: forget requests and erased memory
+# ---------------------------------------------------------------------------
+
+def test_forget_requests_are_found_only_when_aimed_at_the_guide():
+    from app.therapy.summaries import forget_requests
+
+    lines = [
+        _line("u1", "Priya", "actually can you not remember the stuff about my sister? it feels weird", 1),
+        _line("u1", "Priya", "i don't remember the last time we had fun", 2),
+        _line("therapist", "AI", "can you not remember? (guide text is ignored)", 3),
+        _line("u1", "Priya", "ugh forget it", 4),
+        _line("u1", "Priya", "please don't keep that part about my job", 5),
+    ]
+    found = forget_requests(lines)
+    assert len(found) == 2
+    assert "sister" in found[0] and "job" in found[1]
+
+
+def test_people_she_asked_not_to_keep_are_dropped_from_the_profile():
+    from app.therapy.summaries import _drop_forgotten
+
+    profile = {
+        "summary": "Priya feels unsupported by Dev at Sunday dinners. She skipped her sister Meera's 40th in Austin for one.",
+        "people": [{"name": "Dev", "relation": "Husband"}, {"name": "Meera", "relation": "Sister"}],
+        "themes": ["Guilt about missing Meera's birthday", "Feeling unsupported"],
+    }
+    out, dropped = _drop_forgotten(profile, ["can you not remember the stuff about my sister"])
+    assert dropped == ["Meera"]
+    assert [p["name"] for p in out["people"]] == ["Dev"]
+    assert out["themes"] == ["Feeling unsupported"]
+    assert "Meera" not in out["summary"] and "Dev" in out["summary"]
+    same, none = _drop_forgotten(profile, ["please don't keep that part about my job"])
+    assert none == [] and same is profile
+
+
+@db_required
+def test_after_an_erase_the_guide_can_say_the_notes_were_cleared(db_session):
+    person = User(id=uuid.uuid4(), email=f"cleared-{uuid.uuid4().hex[:6]}@example.com", name="Priya")
+    db_session.add(person)
+    db_session.commit()
+    db_session.add(UserProfile(user_id=person.id, data={"memory_erased_at": "2026-12-02T02:03:00"}))
+    for _ in range(2):
+        db_session.add(Session(id=uuid.uuid4(), type="private", status="concluded",
+                               created_by=person.id, participants=[person.id]))
+    session = Session(id=uuid.uuid4(), type="private", status="active", created_by=person.id, participants=[person.id])
+    db_session.add(session)
+    db_session.commit()
+    request = engine.build_private_request(db_session, session, str(person.id), opener=True)
+    context = _flatten(request)
+    assert "they erased what you remembered about them (in Settings, on 2026-12-02)" in context
+    assert "no notes from those conversations" in request.messages[0]["content"]

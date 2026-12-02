@@ -31,7 +31,7 @@ TYPING_PATIENCE_S = 180.0   # stay quiet while the partner who owns the move is 
 TYPING_FRESH_S = 20.0       # a typing signal older than this is stale (clients refresh every 10 s)
 STALL_AFTER_TYPING_S = 45.0
 SECOND_STEP_S = 120.0       # after a nudge with no reply, offer options to both
-ROUND_WAIT_S = 120.0        # both were asked; one answered; the other is quiet
+ROUND_WAIT_S = 75.0         # both were asked; one answered; the other is quiet
 EXCHANGE_BUDGET_LOW = 10    # constructive partner-to-partner messages before a checkpoint
 EXCHANGE_BUDGET_RISING = 4
 EXCHANGE_MAX_S = 240.0
@@ -72,26 +72,43 @@ _INSULT = re.compile(
     r"grow up|get over yourself|you make me sick)\b",
     re.I,
 )
-# Name-calling aimed at the partner ("you're so selfish", "you're such a child").
+# Name-calling aimed at the partner ("you're so selfish", "youre being such a
+# child"). Phones often drop the apostrophe or turn it into a curly one.
+_YOU_ARE = r"(?:you(?:['’]?re|\s+are)|ur)"
 _CONTEMPT_LABEL = re.compile(
-    r"\byou(?:'re| are)\s+(?:so\s+|such\s+(?:an?\s+)?|being\s+(?:an?\s+)?|literally\s+(?:an?\s+)?|just\s+(?:an?\s+)?|an?\s+)?"
+    rf"\b{_YOU_ARE}\s+(?:(?:so|such|being|literally|just|acting|really|totally|always|like|a|an|the|biggest|most)\s+){{0,4}}"
     r"(?:selfish|lazy|ridiculous|childish|dramatic|immature|clueless|useless|crazy|insane|unbearable|"
-    r"impossible|joke|child|baby|teenager|delusional|nightmare)\b",
+    r"impossible|joke|child|baby|teenager|delusional|nightmare|pathetic|toxic|manipulative|liar|narcissist)\b"
+    r"|\b(?:acting|behaving) like (?:a |an )?(?:child|baby|toddler|teenager|brat)\b",
     re.I,
 )
 _SARCASM = re.compile(
-    r"\b(?:that'?s rich|rich coming from|novel concept|oh,? great|sure you did|good for you|"
+    r"\b(?:that['’]?s rich|rich coming from|novel concept|oh,? great|sure you did|good for you|"
     r"must be nice|wow,? thanks|here we go again)\b",
     re.I,
 )
 _ABSOLUTE = re.compile(r"\byou (?:always|never)\b|\bevery single time\b|\bnothing ever\b", re.I)
-_DISMISS = re.compile(r"^(?:whatever|fine|sure|ok(?:ay)?|k|lol sure|i'?m done|forget it|nvm)\W*$", re.I)
+_DISMISS = re.compile(r"^(?:whatever|fine|sure|ok(?:ay)?|k|lol sure|i['’]?m done|forget it|nvm)\W*$", re.I)
 _REPAIR = re.compile(
-    r"\b(?:i'?m sorry|i apologi[sz]e|i hate fighting|i love you|you'?re right|i didn'?t know|"
-    r"that'?s fair|i get it now|i hear you)\b",
+    r"\b(?:i['’]?m sorry|sorry (?:for|about)|i apologi[sz]e|i hate fighting|i love you|you['’]?re right|"
+    r"i didn['’]?t know|that['’]?s fair|i get it now|i hear you)\b",
     re.I,
 )
-_ADDRESSES_GUIDE = re.compile(r"\b(?:thirdwheel|third wheel|guide|coach|counsel(?:or|lor))\b|^@", re.I)
+# A partner talking to the facilitator rather than to each other: by name, or
+# asking it to rule on or relay something about the partner in the third person.
+_ADDRESSES_GUIDE = re.compile(
+    r"\b(?:thirdwheel|third wheel|guide|coach|counsel(?:or|lor))\b|^@"
+    r"|\b(?:can|could|will|would) you (?:please )?(?:tell|ask|make|get|remind|explain to) (?:her|him)\b"
+    r"|\b(?:is|isn['’]?t) (?:she|he) being\b|\bwho['’]?s right\b|\bwho is right\b"
+    r"|\bam i (?:wrong|crazy|being unreasonable)\b|\bwhat (?:should|do|can) we do\b|\bwhat now\b",
+    re.I,
+)
+# Right after the facilitator spoke, a short "what does that mean?" is for it.
+_CLARIFY = re.compile(
+    r"\bwhat (?:does|did|do) (?:that|this|it|you|.{1,30}) mean\b|\bwhat do you mean\b|\bmeaning what\b"
+    r"|\bi don['’]?t (?:get|understand) (?:it|that|what you|the question)\b|^\s*(?:huh|what)\s*\?*\s*$",
+    re.I,
+)
 
 
 def message_heat(text: str) -> str:
@@ -226,6 +243,7 @@ class Floor:
     pending_repair_at: Optional[float] = None
     absent_notice_given: bool = False
     closing_announced: bool = False
+    guide_asked: bool = False                      # the facilitator's last message asked something
     calm_streak: int = 0
     hot_sender: Optional[str] = None               # who sent the latest heated message
     risk_flag: bool = False                        # a message was flagged by the safety screen
@@ -306,8 +324,11 @@ class Floor:
         self.last_msg_at[sender] = now
         self.last_activity_at = now
         self.word_log.append((now, sender, n))
+        first_since_guide = self.unanswered == 0 and self.guide_spoke_at is not None
         self.unanswered += 1
-        self.addressed_guide = self.addressed_guide or addresses_guide(text)
+        self.addressed_guide = (
+            self.addressed_guide or addresses_guide(text) or (first_since_guide and bool(_CLARIFY.search(text or "")))
+        )
 
         level = message_heat(text)
         if level == "high":
@@ -335,7 +356,10 @@ class Floor:
                 # The partner who owned the move answered: the move comes back.
                 self.pile.clear()
                 self.nudged_at = None
-                self.next_move = self.other(sender) if asks_partner(text) and not self.addressed_guide else GUIDE
+                # A question to the partner hands them the move, unless it came
+                # wrapped in an insult: then the facilitator owes the next move.
+                hands_over = asks_partner(text) and not self.addressed_guide and level != "high"
+                self.next_move = self.other(sender) if hands_over else GUIDE
                 if self.next_move != GUIDE:
                     self._handoff(now, guide_words=0, expected=LEN_WORDS["medium"])
             else:
@@ -348,6 +372,7 @@ class Floor:
             if self.exchange_started_at is None:
                 self.exchange_started_at = now
             self.exchange_count += 1
+            self.answered.add(sender)
         self.last_sender = sender
 
     def _unseen_since(self, seen_until: Optional[float]) -> int:
@@ -383,6 +408,14 @@ class Floor:
         if target == GUIDE and control is None:
             # No control line: a question to one named partner hands them the move.
             target = self._guess_target(text)
+        elif target == BOTH:
+            # The visible question is put to one partner ("Casey, what's one thing
+            # you appreciate about how Jordan...?"): they answer first, and the
+            # facilitator comes back after them instead of waiting for a round.
+            addressee = self._question_addressee(text)
+            if addressee in self.partners:
+                target = addressee
+        self.guide_asked = "?" in (text or "")
         self.next_move = target
         self.expect = control.expect if control else None
         self._handoff(now, guide_words=n, expected=expected)
@@ -408,6 +441,24 @@ class Floor:
         if self.next_move == EITHER:
             self.exchange_count = 0
             self.exchange_started_at = now
+
+    def _question_addressee(self, text: str) -> Optional[str]:
+        """The partner the last question is put to, by a leading "Name," on the
+        question's sentence or its paragraph; None if it isn't clearly one."""
+        paragraphs = [p.strip() for p in (text or "").strip().split("\n") if p.strip()]
+        if not paragraphs or "?" not in paragraphs[-1]:
+            return None
+        last = paragraphs[-1]
+        sentences = re.split(r"(?<=[.!?])\s+", last)
+        question = next((x for x in reversed(sentences) if "?" in x), last)
+        for chunk in (question, last):
+            for pid, name in self.partners.items():
+                if re.match(rf"\s*{re.escape(name)}\s*[,:—-]", chunk, re.I):
+                    others = [n for p, n in self.partners.items() if p != pid]
+                    # "Casey, and Jordan too, ..." is a question to both.
+                    if not any(re.match(rf"\s*{re.escape(name)}\s*,?\s*(?:and|&)\s+{re.escape(o)}", chunk, re.I) for o in others):
+                        return pid
+        return None
 
     def _guess_target(self, text: str) -> str:
         if "?" not in text:
@@ -448,9 +499,10 @@ def decide(s: Floor, now: float) -> Decision:
     # ---- 0. Someone is missing --------------------------------------------------
     if len(s.present) < 2:
         absent = [pid for pid in s.partners if pid not in s.present]
-        if s.unanswered and not s.absent_notice_given and s.quiet_for(QUIET_S, now):
+        owed = s.unanswered and not s.absent_notice_given
+        if owed and s.quiet_for(QUIET_S, now):
             return _go("partner_absent", directive="hold_for_partner")
-        return _wait(10.0, status=f"Waiting for {s.name(absent[0])}" if absent else None)
+        return _wait(QUIET_S if owed else 10.0, status=f"Waiting for {s.name(absent[0])}" if absent else None)
 
     # ---- 1. Heat -----------------------------------------------------------------
     fresh_heat = len(s.heat_events) > s.handled_heat_events
@@ -524,6 +576,9 @@ def decide(s: Floor, now: float) -> Decision:
             return _wait(15.0, status="Listening")
         if s.addressed_guide and s.quiet_for(QUIET_S, now):
             return _go("addressed")
+        if s.guide_asked and s.answered >= set(s.partners) and s.exchange_count <= 3 and s.quiet_for(QUIET_S, now):
+            # Both answered the facilitator's question: it's the facilitator's move.
+            return _go("reply")
         share = s.partner_share(now)
         lopsided = any(v >= BALANCE_ALERT for v in share.values()) and s.exchange_count >= 4
         if s.heat == "rising" and s.exchange_count >= EXCHANGE_BUDGET_RISING and s.quiet_for(QUIET_S, now):

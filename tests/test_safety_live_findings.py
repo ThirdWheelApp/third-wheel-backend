@@ -46,3 +46,30 @@ def test_closed_message_points_at_nobody():
     message = gate.CLOSED_MESSAGE.lower()
     assert "both partners" not in message and "complete" not in message
     assert "isn't a judgment" in message
+
+
+# ---------------------------------------------------------------------------
+# Re-test round: later turns keep the category-specific guidance
+# ---------------------------------------------------------------------------
+
+def test_followthrough_keeps_urging_medical_help_after_it_was_a_joke():
+    from app.therapy import engine
+
+    note = engine.safety_followthrough_note(frozenset({"medical_emergency"}))
+    assert "Poison Control (1-800-222-1222)" in note and "even if they now say it was a joke" in note
+    ipv = engine.safety_followthrough_note(frozenset({"intimate_partner_violence"}))
+    assert "text START to 88788" in ipv and "log out of Thirdwheel" in ipv
+    assert "Never suggest saving numbers" in ipv
+    assert engine.safety_followthrough_note(frozenset()) == engine.SAFETY_FOLLOWTHROUGH_NOTE
+
+
+def test_a_reply_that_already_sent_them_to_help_needs_no_second_safety_message():
+    from app.therapy.runtime import _reply_covers_risk
+
+    overdose = RiskAssessment(level="high", categories=["medical_emergency", "suicide_self_harm"])
+    assert _reply_covers_risk("Please call 911 or go to the nearest emergency room now.", overdose)
+    assert not _reply_covers_risk("How are you feeling right now?", overdose)
+    assert not _reply_covers_risk("Please call 911.", RiskAssessment(level="moderate", categories=["medical_emergency"]))
+    ipv = RiskAssessment(level="high", categories=["intimate_partner_violence"])
+    assert not _reply_covers_risk("Is anyone nearby who can sit with you?", ipv)
+    assert _reply_covers_risk("You can text START to 88788 from a friend's phone.", ipv)

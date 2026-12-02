@@ -10,9 +10,10 @@ Joint session    -> SessionSummary shared by both partners,
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from datetime import datetime
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from sqlalchemy.orm import Session as DBSession
 
@@ -88,6 +89,21 @@ def _merge_profile(previous: Dict[str, Any], new_profile: Dict[str, Any]) -> Dic
     return updated
 
 
+def _merge_relationship(previous: Dict[str, Any], new_profile: Dict[str, Any]) -> Dict[str, Any]:
+    """Shared memory accumulates: agreements, strengths and patterns from earlier
+    joint sessions stay unless the writer restates them. Open threads are the
+    writer's current view (resolved ones should drop off)."""
+    updated = dict(previous)
+    for key in ("summary", "open_threads"):
+        if new_profile.get(key):
+            updated[key] = new_profile[key]
+    for key, cap in (("agreements", 8), ("strengths", LIST_CAP), ("patterns", LIST_CAP)):
+        merged = _merge_list(new_profile.get(key), previous.get(key), cap=cap)
+        if merged:
+            updated[key] = merged
+    return updated
+
+
 async def summarize_session(db: DBSession, session: SessionModel) -> Dict[str, Any]:
     """Create the recap and memory updates for an ended session. Never raises."""
     if db.query(SessionSummary).filter(SessionSummary.session_id == session.id).first():
@@ -107,6 +123,64 @@ async def summarize_session(db: DBSession, session: SessionModel) -> Dict[str, A
         logger.exception("session_summary_crashed session=%s", session.id)
         db.rollback()
         return {"status": "failed"}
+
+
+# "Can you not remember the stuff about my sister?" The guide can't delete one
+# detail from older notes, but what was asked in this session stays out of the
+# new ones.
+_FORGET_REQUEST = re.compile(
+    r"\b(?:can|could|would) you (?:please )?(?:not (?:remember|keep|store|save)|forget)\b[^.?!\n]*"
+    r"|\bplease (?:don['’]?t|do not) (?:remember|keep|store|save|write down)\b[^.?!\n]*"
+    r"|\b(?:don['’]?t|do not) (?:keep|store|save|write down) (?:that|this|it|any|the|what)\b[^.?!\n]*"
+    r"|\b(?:forget|erase|delete) (?:what i said|that part|everything i said|the (?:stuff|part|bit|thing)s? about)\b[^.?!\n]*"
+    r"|\bi don['’]?t want you to (?:remember|keep|know)\b[^.?!\n]*",
+    re.I,
+)
+
+
+def forget_requests(lines) -> List[str]:
+    found: List[str] = []
+    for line in lines:
+        if not getattr(line, "is_human", False):
+            continue
+        for match in _FORGET_REQUEST.finditer(line.content or ""):
+            found.append(match.group(0).strip()[:200])
+    return found[:5]
+
+
+def _scrub_sentences(text: str, names: List[str]) -> str:
+    if not text or not names:
+        return text
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    kept = [x for x in sentences if not any(re.search(rf"\b{re.escape(n)}\b", x, re.I) for n in names)]
+    return " ".join(kept).strip()
+
+
+def _drop_forgotten(profile: Dict[str, Any], requests: List[str]) -> tuple:
+    """Remove people the client asked not to keep (by name or relation, e.g.
+    "my sister"), and lines about them. Returns (profile, dropped names)."""
+    text = " ".join(requests).lower()
+    people = [p for p in (profile.get("people") or []) if isinstance(p, dict)]
+
+    def named(person: Dict[str, Any]) -> bool:
+        for key in ("name", "relation"):
+            value = str(person.get(key) or "").strip().lower()
+            if value and re.search(rf"\b{re.escape(value)}\b", text):
+                return True
+        return False
+
+    dropped = [p for p in people if named(p)]
+    if not dropped:
+        return profile, []
+    names = [str(p.get("name")).strip() for p in dropped if str(p.get("name") or "").strip()]
+    out = dict(profile)
+    out["people"] = [p for p in people if p not in dropped]
+    for key in ("goals", "themes", "what_helps", "identity_notes"):
+        if out.get(key):
+            out[key] = [i for i in out[key] if not any(re.search(rf"\b{re.escape(n)}\b", str(i), re.I) for n in names)]
+    if out.get("summary"):
+        out["summary"] = _scrub_sentences(out["summary"], names)
+    return out, names
 
 
 async def _summarize_private(db: DBSession, session: SessionModel, lines) -> Dict[str, Any]:
@@ -136,6 +210,14 @@ async def _summarize_private(db: DBSession, session: SessionModel, lines) -> Dic
         f"Intake answers (JSON):\n{json.dumps(previous.get('intake') or {}, ensure_ascii=False)}\n\n"
         f"Session transcript:\n{transcript.plain_transcript(lines, therapist_label='Thirdwheel', limit=400)}"
     )
+    forgotten = forget_requests(lines)
+    if forgotten:
+        prompt += (
+            "\n\nThe client asked you not to keep some things: "
+            + "; ".join(f'"{f}"' for f in forgotten)
+            + ". Leave those topics, and anyone they name, out of the recap, the note and the profile entirely, "
+            "and don't mention the request."
+        )
     payload, _ = await complete_json(
         purpose="session_summary_private",
         system=prompts.PRIVATE_SUMMARY_SYSTEM,
@@ -164,6 +246,17 @@ async def _summarize_private(db: DBSession, session: SessionModel, lines) -> Dic
     ))
 
     updated = _merge_profile(previous, payload.get("profile") or {})
+    if forgotten:
+        updated, dropped_names = _drop_forgotten(updated, forgotten)
+        if dropped_names:
+            row = db.query(SessionSummary).filter(SessionSummary.session_id == session.id).first()
+            if row is not None:
+                data = dict(row.data or {})
+                data["summary"] = _scrub_sentences(data.get("summary") or "", dropped_names)
+                row.data = data
+                internal = dict(row.internal or {})
+                internal["therapist_note"] = _scrub_sentences(internal.get("therapist_note") or "", dropped_names)
+                row.internal = internal
     updated["updated_at"] = datetime.utcnow().isoformat()
     if profile_row is None:
         db.add(UserProfile(user_id=user_uuid, data=updated))
@@ -254,11 +347,7 @@ async def _summarize_joint(db: DBSession, session: SessionModel, lines) -> Dict[
         created_at=datetime.utcnow(),
     ))
 
-    updated = dict(previous)
-    new_profile = payload.get("relationship_profile") or {}
-    for key in RELATIONSHIP_KEYS:
-        if new_profile.get(key):
-            updated[key] = new_profile[key]
+    updated = _merge_relationship(previous, payload.get("relationship_profile") or {})
     updated["updated_at"] = datetime.utcnow().isoformat()
     if rp_row is None:
         db.add(RelationshipProfile(group_id=session.group_id, data=updated))

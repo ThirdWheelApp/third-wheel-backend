@@ -114,12 +114,15 @@ def test_pending_invite_acceptance_preserves_private_session_group(db_session):
 def test_no_email_invite_flow_through_api(db_session):
     from fastapi.testclient import TestClient
 
+    from app.db.database import get_db
     from app.main import app
     from app.utils.auth import get_current_user
 
     inviter_id = uuid.uuid4()
     partner_id = uuid.uuid4()
 
+    # Keep the API on the isolated test database, not the developer's.
+    app.dependency_overrides[get_db] = lambda: db_session
     client = TestClient(app)
     try:
         response = client.post(

@@ -333,6 +333,10 @@ async def forget_my_memory(
             JointGuidanceContext.subject_user_id == user_uuid
         ).delete(),
     }
+    # Only the date of the erase is kept, so the guide can say honestly that it
+    # is starting fresh because they cleared their notes.
+    from datetime import datetime as _dt
+    db.add(UserProfile(user_id=user_uuid, data={"memory_erased_at": _dt.utcnow().isoformat()}))
     db.commit()
     return {"forgotten": True, "removed": removed}
 

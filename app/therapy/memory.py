@@ -395,9 +395,13 @@ def render_private_context(ctx: PrivateContext) -> str:
     elif not has_notes(ctx):
         # Earlier sessions exist but nothing is remembered from them (the person
         # erased their memory, or the recap isn't ready yet).
+        erased = str((ctx.profile or {}).get("memory_erased_at") or "")[:10]
         lines.append(
-            "History: you've talked before, but you have no notes from those conversations. "
-            "Don't refer to anything from earlier sessions or say you remember them; start fresh "
+            "History: you've talked before, but you have no notes from those conversations"
+            + (f": they erased what you remembered about them (in Settings, on {erased}). If they ask whether you "
+               "remember them, say plainly that their notes were erased, so you're starting fresh, and that you're "
+               "glad they're here. " if erased else ". ")
+            + "Don't refer to anything from earlier sessions or say you remember them; start fresh "
             "and let them tell you what matters."
         )
     else:

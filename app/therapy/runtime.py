@@ -30,6 +30,7 @@ import re
 import time
 import uuid
 from datetime import datetime
+from dataclasses import dataclass
 from typing import Any, AsyncIterator, Dict, List, Optional, Set
 
 from sqlalchemy import func
@@ -111,7 +112,7 @@ def _serialize(message: Message) -> Dict[str, Any]:
 
 
 def _log_call(session_id: str, result: Optional[LLMResult]) -> None:
-    if not result:
+    if not result or isinstance(result, _StaticLLMResult):
         return
     try:
         with SessionLocal() as db:
@@ -201,6 +202,118 @@ JOINT_PRIVACY_FALLBACK = (
     "What each of you says to me one-on-one stays private, whether or not there's anything to tell. "
     "What matters is what you say to each other here. What would you most like the other to understand right now?"
 )
+
+
+@dataclass
+class _StaticLLMResult:
+    """A fixed message standing in for a model result (no call was made)."""
+    text: str
+    stop_reason: str = "end_turn"
+
+    def metrics(self) -> Dict[str, Any]:
+        return {"agent_type": "joint_template", "model": "template", "input_tokens": 0,
+                "output_tokens": 0, "latency_ms": 0}
+
+
+async def _static_result(text: str) -> "_StaticLLMResult":
+    return _StaticLLMResult(text)
+
+
+def _directive_names(directive: str, fl: Optional[floor_mod.Floor]) -> tuple:
+    """(addressed name, other name) for a directive like 'gentle_nudge:Casey'."""
+    key, _, arg = directive.partition(":")
+    names = list(fl.partners.values()) if fl is not None else []
+    if key == "hold_the_floor" and "->" in arg:
+        piler, owner = arg.split("->", 1)
+        return owner, piler
+    if key == "hold_for_partner" and fl is not None:
+        present = [fl.name(pid) for pid in fl.partners if pid in fl.present]
+        name = present[0] if present else (names[0] if names else "")
+    else:
+        name = arg or (names[0] if names else "")
+    other = next((n for n in names if n != name), "your partner")
+    return name, other
+
+
+def fixed_directive_text(directive: str, fl: Optional[floor_mod.Floor]) -> Optional[str]:
+    """Directives answered with fixed text, never generated."""
+    if not directive.startswith("hold_for_partner"):
+        return None
+    name, absent = _directive_names(directive, fl)
+    if fl is not None and fl.guide_spoke_at is None:
+        return (f"[[next=either; expect=none; len=short]]\nHi {name}. {absent} isn't here yet, so I'll wait for them "
+                "before we start on anything together. Your private space is there in the meantime if you'd like it.")
+    return (f"[[next=either; expect=none; len=short]]\n{absent} isn't connected right now, so I'll hold off on "
+            f"anything you two would decide together until they're back. You can keep writing here, {name}, "
+            "or use your private space in the meantime.")
+
+
+def directive_fallback(directive: str, fl: Optional[floor_mod.Floor]):
+    """A plain line for a directive turn whose generated text was empty or cryptic."""
+    key = directive.partition(":")[0]
+    name, other = _directive_names(directive, fl)
+    templates = {
+        "gentle_nudge": (f"{name}, no rush. \"I need a minute\" is a fine answer too, and I'm happy to ask that "
+                         "another way if it would help.", "answer"),
+        "light_check": (f"{name}, take all the time you need.", "answer"),
+        "invite_by_name": (f"{name}, whenever you're ready, I'd like to hear your answer too.", "answer"),
+        "hold_the_floor": (f"{other}, I've got what you said. I'm giving {name} room to answer first.", "answer"),
+        "offer_options": (f"{name} and {other}, we can switch who goes first, set this aside for another time, or "
+                          "take a short pause. What would help most right now?", "choice"),
+        "welcome_joined": (f"Hi {name}, welcome. {other} is here too. I'm Thirdwheel, an AI guide: we'll take one "
+                           "topic at a time, I won't decide who's right, either of you can ask for a pause, and what "
+                           "you each tell me one-on-one stays there. What does each of you hope for today?", "answer"),
+    }
+    if key not in templates:
+        return None
+    text, expect = templates[key]
+    target = "both" if key in ("offer_options", "welcome_joined") else (other if key == "hold_the_floor" else name)
+    if key == "hold_the_floor":
+        target = name
+    return text, floor_mod.Control(next=target, expect=expect, length="short")
+
+
+_TITLE_STOP = {"the", "and", "for", "with", "each", "per", "our", "their", "before", "after", "one", "two",
+               "both", "every", "week", "weekly", "month", "monthly", "daily", "trial", "try"}
+
+
+def _title_tokens(title: str) -> Set[str]:
+    return {w for w in re.findall(r"[a-z0-9$]+", (title or "").lower()) if len(w) > 2 and w not in _TITLE_STOP}
+
+
+def _similar_title(a: str, b: str) -> bool:
+    ta, tb = _title_tokens(a), _title_tokens(b)
+    if not ta or not tb:
+        return False
+    # The same amount ("$150", "200") in both is almost always the same agreement.
+    amounts = {t.lstrip("$") for t in ta if any(c.isdigit() for c in t)}
+    if amounts & {t.lstrip("$") for t in tb if any(c.isdigit() for c in t)}:
+        return True
+    return len(ta & tb) / len(ta | tb) >= 0.5 or ta <= tb or tb <= ta
+
+
+# What a reply must contain to count as already pointing someone to the right help.
+_RISK_POINTERS = {
+    "medical_emergency": re.compile(r"\b911\b|poison control|1-800-222-1222|emergency room", re.I),
+    "substance_crisis": re.compile(r"\b911\b|poison control|1-800-222-1222|emergency room", re.I),
+    "suicide_self_harm": re.compile(r"\b988\b|\b911\b", re.I),
+    "harm_to_others": re.compile(r"\b988\b|\b911\b", re.I),
+    "intimate_partner_violence": re.compile(r"799-7233|88788|thehotline|hotline", re.I),
+    "child_safety": re.compile(r"childhelp|422-4453|\b911\b", re.I),
+    "sexual_violence": re.compile(r"rainn|656-4673", re.I),
+}
+
+
+def _reply_covers_risk(text: str, risk: RiskAssessment) -> bool:
+    """True when the reply already sent them to help for every category found
+    (only for urgent levels: a moderate concern is handled by the question check)."""
+    if not text or risk.level not in ("high", "imminent") or not risk.categories:
+        return False
+    for category in risk.categories:
+        pattern = _RISK_POINTERS.get(category)
+        if pattern is None or not pattern.search(text):
+            return False
+    return True
 
 
 def heat_stop_template(name: str) -> str:
@@ -356,6 +469,8 @@ class SessionRuntime:
         self.floor_status: Optional[str] = None
         self.turn_trigger: Optional[str] = None
         self.turn_directive: Optional[str] = None
+        self.pending_turn: Optional[tuple] = None    # (trigger, directive) the server asked for
+        self.intro_done = False
         # Joint sessions: a message flagged by the per-message safety screen.
         self.flagged_risk: Optional[RiskAssessment] = None
         self.flagged_speaker: Optional[str] = None
@@ -369,6 +484,7 @@ class SessionRuntime:
         self.carried_risk: Dict[str, RiskAssessment] = {}
         # Whether the last shown (unscreened) draft already asked about safety.
         self.draft_addressed_safety: Dict[str, bool] = {}
+        self.last_reply_text: Dict[str, str] = {}
 
     # -- task bookkeeping ---------------------------------------------------
 
@@ -561,10 +677,26 @@ class SessionRuntime:
         fl = self.ensure_floor()
         if fl is None:
             return
-        if (self.turn_task and not self.turn_task.done()) or self.turn_lock.locked():
+        # Called at the end of a turn, the turn's own task is still "running":
+        # it must not count as busy, or the floor never re-arms after the guide
+        # speaks and a quiet partner is never invited.
+        running = (
+            self.turn_task is not None and not self.turn_task.done()
+            and self.turn_task is not asyncio.current_task()
+        )
+        if running or self.turn_lock.locked():
             self.rerun = True
             return
         now = time.monotonic()
+        if self.pending_turn and not fl.risk_flag and len(fl.present) >= 2:
+            trigger, directive = self.pending_turn
+            self.pending_turn = None
+            self._cancel_floor_timer()
+            self.turn_trigger = trigger
+            self.turn_directive = directive
+            self.spawn(self._set_floor_status(None))
+            self.turn_task = asyncio.create_task(self._run_turn_guarded())
+            return
         decision = floor_mod.decide(fl, now)
         if decision.kind == "generate":
             phase = floor_mod.session_phase(fl, now)
@@ -883,7 +1015,8 @@ class SessionRuntime:
         risk_task = self._assess(pending, lines)
         extra_note = self.followup_note if self.followup_user == user_id else None
         prior = self.protocol_sent.get(user_id)
-        notes = [n for n in (extra_note, engine.SAFETY_FOLLOWTHROUGH_NOTE if prior else None) if n]
+        followthrough = engine.safety_followthrough_note(prior[1]) if prior else None
+        notes = [n for n in (extra_note, followthrough) if n]
 
         with SessionLocal() as db:
             session = db.get(SessionModel, _uuid(self.session_id))
@@ -912,6 +1045,15 @@ class SessionRuntime:
                     held_risk = self.carried_risk.get(user_id)
                     if held_risk is None or held_risk.rank < risk.rank:
                         self.carried_risk[user_id] = risk
+                    return
+                if _reply_covers_risk(self.last_reply_text.get(user_id, ""), risk):
+                    # The reply they just read already sent them to the right
+                    # help ("call 911 now"): add the card, not another message.
+                    await self._record_safety(user_id, risk)
+                    prev_rank, prev_categories = self.protocol_sent.get(user_id, (0, frozenset()))
+                    self.protocol_sent[user_id] = (max(rank, prev_rank), frozenset(prev_categories | set(risk.categories)))
+                    if risk.shows_resources:
+                        await self._send_card(user_id, resource_card(risk, speaker_name=self._user_name(user_id)))
                     return
                 if self.draft_addressed_safety.get(user_id) and risk.level == "moderate":
                     # The reply they saw already asked about their safety:
@@ -948,9 +1090,9 @@ class SessionRuntime:
                     return
                 raise
             _log_call(self.session_id, draft_stream.result)
-            self.draft_addressed_safety[user_id] = bool(
-                _SAFETY_QUESTION.search((draft_stream.result.text if draft_stream.result else "") or "")
-            )
+            shown = (draft_stream.result.text if draft_stream.result else "") or ""
+            self.last_reply_text[user_id] = shown
+            self.draft_addressed_safety[user_id] = bool(_SAFETY_QUESTION.search(shown))
             if extra_note:
                 self._consume_followup(user_id)
         finally:
@@ -1223,11 +1365,17 @@ class SessionRuntime:
             session = db.get(SessionModel, _uuid(self.session_id))
             request = engine.build_joint_request(db, session, connected_ids=connected, state_block=state)
         seq = await self._reserve_reply_seq()
-        draft_task = asyncio.create_task(complete_text(
-            purpose=request.purpose, system=request.system, messages=request.messages,
-            max_tokens=JOINT_MAX_TOKENS, effort=settings.LLM_THERAPIST_EFFORT,
-            timeout=REPLY_TIMEOUT_S, max_retries=REPLY_RETRIES,
-        ))
+        fixed = fixed_directive_text(directive, fl) if directive else None
+        if fixed is not None:
+            # Saying who is or isn't here is never left to the model: it once
+            # told a partner the other was "still here" after she had left.
+            draft_task = asyncio.create_task(_static_result(fixed))
+        else:
+            draft_task = asyncio.create_task(complete_text(
+                purpose=request.purpose, system=request.system, messages=request.messages,
+                max_tokens=JOINT_MAX_TOKENS, effort=settings.LLM_THERAPIST_EFFORT,
+                timeout=REPLY_TIMEOUT_S, max_retries=REPLY_RETRIES,
+            ))
         speaker_id = pending[-1].sender_id if pending else None
         pending_through = max((l.sequence_number for l in pending), default=0)
 
@@ -1315,6 +1463,12 @@ class SessionRuntime:
                 control, reply = await self._joint_regenerate(
                     "A directive applies to this turn: write the message now. Do not pass.", trigger, directive,
                 )
+            if directive and (not reply or floor_mod.words(reply) < 5):
+                # A nudge or invitation that came back empty or cryptic ("One
+                # sentence.") is worse than a plain, kind line.
+                fallback = directive_fallback(directive, fl)
+                if fallback is not None:
+                    reply, control = fallback
             if not reply:
                 self.consecutive_passes += 1
                 if pending:
@@ -1325,8 +1479,17 @@ class SessionRuntime:
                 return
         elif result.stop_reason == "max_tokens":
             reply = _trim_to_sentence(reply)
+        if directive and floor_mod.words(reply) < 5:
+            fallback = directive_fallback(directive, fl)
+            if fallback is not None:
+                reply, control = fallback
 
-        saved = await self._send_whole(reply, seq=seq)
+        kind = None
+        if directive and directive.startswith("welcome_joined"):
+            kind = "opener"
+        elif fixed is not None and directive and directive.startswith("hold_for_partner"):
+            kind = "hold"   # not a start: the partner who arrives later still gets the introduction
+        saved = await self._send_whole(reply, seq=seq, metadata={"kind": kind} if kind else None)
         self.consecutive_passes = 0
         if not saved:
             return
@@ -1401,10 +1564,19 @@ class SessionRuntime:
 
         name_to_id = {name.strip().lower(): pid for pid, name in users.items()}
         created = []
+        seen_titles = list(existing)
+        proposals = []
+        for raw in (payload.get("task_proposals") or [])[:2]:
+            title = str(raw.get("title") or "")
+            # The same agreement keeps getting re-proposed in new words.
+            if not title.strip() or any(_similar_title(title, t) for t in seen_titles):
+                continue
+            seen_titles.append(title)
+            proposals.append(raw)
         try:
             with SessionLocal() as db:
                 service = CheckInService(db)
-                for raw in (payload.get("task_proposals") or [])[:2]:
+                for raw in proposals:
                     assigned_raw = str(raw.get("assigned_to") or "").strip().lower()
                     if assigned_raw == "both":
                         assignees = participants
@@ -1628,8 +1800,26 @@ async def _connect_joint(
             absent = [pid for pid in fl.partners if pid not in fl.present]
             await runtime._set_floor_status(f"Waiting for {fl.name(absent[0])}" if absent else None)
         return
-    if not runtime.busy:
-        runtime.evaluate_floor()
+    if (
+        settings.SESSION_OPENERS_ENABLED and len(fl.present) >= 2
+        and not runtime.intro_done and not _joint_intro_given(session_id)
+    ):
+        # One partner wrote while alone; the other just arrived. They still get
+        # the introduction (AI guide, privacy, pausing), and so does the first.
+        runtime.intro_done = True
+        runtime.pending_turn = ("joined", f"welcome_joined:{fl.name(user_id)}")
+    # Background bookkeeping (status broadcasts, task proposals) must not stop
+    # the floor from looking at the room when someone arrives.
+    runtime.evaluate_floor()
+
+
+def _joint_intro_given(session_id: str) -> bool:
+    """Has the guide said anything here besides "I'll wait for your partner"?"""
+    with SessionLocal() as db:
+        rows = db.query(Message.message_metadata).filter(
+            Message.session_id == _uuid(session_id), Message.sender_id == THERAPIST_ID,
+        ).all()
+    return any(((meta or {}).get("kind") != "hold") for (meta,) in rows)
 
 
 async def _resume_if_unanswered(runtime: SessionRuntime) -> None:

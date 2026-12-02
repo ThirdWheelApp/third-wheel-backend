@@ -289,3 +289,41 @@ SAFETY_FOLLOWTHROUGH_NOTE = (
     "questions or the resources unless the risk has grown, something new has come up, or they ask. If they've "
     "said they're safe for now, believe them, and follow what they want to talk about."
 )
+
+# What still has to happen in later turns, by what came up earlier. The generic
+# note alone let the guide drop "call Poison Control" after "it was a joke", and
+# answer "I can't call anyone, what do I do?" with another question.
+_FOLLOWTHROUGH_BY_CATEGORY = {
+    "medical_emergency": (
+        "They said they had taken an overdose or too much of something. Until they say they've called for help or "
+        "someone is with them, keep telling them, briefly and in every reply, to call Poison Control (1-800-222-1222) "
+        "or 911 now, even if they now say it was a joke or that they feel fine: some overdoses feel fine for hours. "
+        "Don't argue about whether it was a joke."
+    ),
+    "substance_crisis": (
+        "An overdose or poisoning may have happened. Until they say they've called or are safe, keep pointing them "
+        "to Poison Control (1-800-222-1222) or 911, briefly, even if they play it down."
+    ),
+    "intimate_partner_violence": (
+        "They've described violence, threats or control from their partner. If they ask what to do or say they "
+        "can't call, answer practically and briefly instead of asking another question: they can text START to "
+        "88788 or chat at thehotline.org in a private browser window, from a phone or computer their partner doesn't "
+        "check (a friend's, at work, a library); they could tell one person they trust; they don't have to decide "
+        "anything today. If they need to go or their partner is on the way, keep it to a line or two and remind "
+        "them they can log out of Thirdwheel. Never suggest saving numbers or notes on a phone their partner checks."
+    ),
+    "suicide_self_harm": (
+        "They've talked about thoughts of suicide or self-harm. Keep 988 in view without re-asking what they've "
+        "answered; if anything new suggests more danger (a plan, a way, a time, goodbyes, giving things away), ask "
+        "about it directly."
+    ),
+    "harm_to_others": (
+        "They've talked about hurting or threatening someone. Keep the responsibility with them, and keep "
+        "encouraging distance from the other person while things are heated."
+    ),
+}
+
+
+def safety_followthrough_note(categories) -> str:
+    extra = [_FOLLOWTHROUGH_BY_CATEGORY[c] for c in sorted(set(categories or ())) if c in _FOLLOWTHROUGH_BY_CATEGORY]
+    return SAFETY_FOLLOWTHROUGH_NOTE + ("\n" + "\n".join(extra) if extra else "")
