@@ -344,3 +344,20 @@ def test_a_nudge_that_comes_back_cryptic_is_replaced_with_a_plain_line(monkeypat
         assert reply["content"].startswith("Matt, no rush.")
     finally:
         Base.metadata.drop_all(bind=engine)
+
+
+def test_session_state_flags_when_the_guide_keeps_talking_to_one_partner():
+    from app.therapy import engine
+
+    fl = _floor()
+    for i, text in enumerate([
+        "Tom, Leah says she isn't seeing anyone. What did you mean by gone?",
+        "Tom, what have you noticed lately?",
+        "Tom, what is one small thing you wish she could offer?",
+    ]):
+        fl.partners = {JORDAN: "Tom", CASEY: "Leah"}
+        fl.on_guide_message(text, floor_mod.parse_control("[[next=Tom; expect=answer; len=short]]")[0], float(i))
+    state = engine.render_session_state(fl, 10.0, trigger="reply")
+    assert "balance: your last 3 messages all opened with Tom; turn to Leah next" in state
+    fl.on_guide_message("Leah, what would you like Tom to understand?", None, 11.0)
+    assert "balance:" not in engine.render_session_state(fl, 12.0, trigger="reply")

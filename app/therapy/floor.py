@@ -244,6 +244,7 @@ class Floor:
     absent_notice_given: bool = False
     closing_announced: bool = False
     guide_asked: bool = False                      # the facilitator's last message asked something
+    addressed_log: List[Optional[str]] = field(default_factory=list)   # who each facilitator message spoke to first
     calm_streak: int = 0
     hot_sender: Optional[str] = None               # who sent the latest heated message
     risk_flag: bool = False                        # a message was flagged by the safety screen
@@ -416,6 +417,7 @@ class Floor:
             if addressee in self.partners:
                 target = addressee
         self.guide_asked = "?" in (text or "")
+        self.addressed_log.append(self._leading_name(text))
         self.next_move = target
         self.expect = control.expect if control else None
         self._handoff(now, guide_words=n, expected=expected)
@@ -441,6 +443,25 @@ class Floor:
         if self.next_move == EITHER:
             self.exchange_count = 0
             self.exchange_started_at = now
+
+    def _leading_name(self, text: str) -> Optional[str]:
+        """The partner a facilitator message opens with ("Tom, ..."), if any."""
+        for pid, name in self.partners.items():
+            if re.match(rf"\s*{re.escape(name)}\s*[,:—-]", text or "", re.I):
+                return pid
+        return None
+
+    def same_addressee_streak(self) -> Tuple[Optional[str], int]:
+        """(partner, count) when the facilitator's latest messages all opened with the same partner."""
+        if not self.addressed_log or self.addressed_log[-1] is None:
+            return None, 0
+        last = self.addressed_log[-1]
+        count = 0
+        for pid in reversed(self.addressed_log):
+            if pid != last:
+                break
+            count += 1
+        return last, count
 
     def _question_addressee(self, text: str) -> Optional[str]:
         """The partner the last question is put to, by a leading "Name," on the

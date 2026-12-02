@@ -266,6 +266,13 @@ def render_session_state(
             text += f" | your share of all words {round(guide * 100)}%"
         lines.append(text)
     lines.append(f"heat: {fl.heat} (heated moments in last 10 min: {fl.heat_events_within(floor_mod.REPEAT_HEAT_WINDOW_S, now)})")
+    who, streak = fl.same_addressee_streak()
+    if who and streak >= 3:
+        other = fl.name(fl.other(who))
+        lines.append(
+            f"balance: your last {streak} messages all opened with {fl.name(who)}; turn to {other} next and speak "
+            f"to {other} directly, unless {fl.name(who)} is in the middle of answering you"
+        )
     elapsed = max(0, int((now - fl.started_at) // 60))
     lines.append(f"clock: {elapsed} min in (start closing around 30, suggest ending by 50)")
     text = _directive_text(directive, fl)
