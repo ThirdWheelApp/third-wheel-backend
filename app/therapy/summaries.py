@@ -156,31 +156,89 @@ def _scrub_sentences(text: str, names: List[str]) -> str:
     return " ".join(kept).strip()
 
 
+_NOT_A_TOPIC = {"it", "that", "this", "stuff", "things", "thing", "what", "everything", "anything", "them",
+                "him", "her", "me", "us", "all", "any", "some"}
+
+
+def _forget_terms(requests: List[str]) -> set:
+    """Topic words from the requests themselves ("the stuff about my sister" -> sister)."""
+    terms = set()
+    for request in requests:
+        for match in re.finditer(r"\babout (?:my |the |our |his |her |their |that |what (?:i said about )?)?([a-z][a-z'\-]+)", request, re.I):
+            word = match.group(1).lower()
+            if word not in _NOT_A_TOPIC:
+                terms.add(word)
+    return terms
+
+
+def _mentions(text: str, terms) -> bool:
+    return any(re.search(rf"\b{re.escape(t)}\b", str(text), re.I) for t in terms)
+
+
 def _drop_forgotten(profile: Dict[str, Any], requests: List[str]) -> tuple:
-    """Remove people the client asked not to keep (by name or relation, e.g.
-    "my sister"), and lines about them. Returns (profile, dropped names)."""
+    """Remove what the client asked not to keep: people named or described in
+    the request ("my sister"), and lines and sentences about them or the topic.
+    Returns (profile, the terms used)."""
     text = " ".join(requests).lower()
+    terms = set(_forget_terms(requests))
     people = [p for p in (profile.get("people") or []) if isinstance(p, dict)]
 
     def named(person: Dict[str, Any]) -> bool:
         for key in ("name", "relation"):
             value = str(person.get(key) or "").strip().lower()
-            if value and re.search(rf"\b{re.escape(value)}\b", text):
+            if value and (re.search(rf"\b{re.escape(value)}\b", text) or value in terms):
                 return True
         return False
 
     dropped = [p for p in people if named(p)]
-    if not dropped:
+    for person in dropped:
+        for key in ("name", "relation"):
+            value = str(person.get(key) or "").strip()
+            if value:
+                terms.add(value.lower())
+    if not terms:
         return profile, []
-    names = [str(p.get("name")).strip() for p in dropped if str(p.get("name") or "").strip()]
     out = dict(profile)
-    out["people"] = [p for p in people if p not in dropped]
+    if dropped:
+        out["people"] = [p for p in people if p not in dropped]
     for key in ("goals", "themes", "what_helps", "identity_notes"):
         if out.get(key):
-            out[key] = [i for i in out[key] if not any(re.search(rf"\b{re.escape(n)}\b", str(i), re.I) for n in names)]
+            out[key] = [i for i in out[key] if not _mentions(i, terms)]
     if out.get("summary"):
-        out["summary"] = _scrub_sentences(out["summary"], names)
-    return out, names
+        out["summary"] = _scrub_sentences(out["summary"], sorted(terms))
+    return out, sorted(terms)
+
+
+def _scrub_recap(recap: Dict[str, Any], terms: List[str]) -> Dict[str, Any]:
+    out = dict(recap)
+    for key in ("summary", "next_time"):
+        if out.get(key):
+            out[key] = _scrub_sentences(out[key], terms)
+    for key in ("takeaways", "practices"):
+        if out.get(key):
+            out[key] = [i for i in out[key] if not _mentions(i, terms)]
+    return out
+
+
+# Shown in session history, which a partner who checks the phone can open.
+SAFE_RECAP = {
+    "title": "Time for yourself",
+    "summary": "You took some time for yourself today. This space is here whenever you want it.",
+    "takeaways": [],
+    "practices": [],
+    "next_time": "",
+}
+
+
+def _at_risk_from_partner(db: DBSession, session: SessionModel, user_uuid) -> bool:
+    events = db.query(SafetyEvent).filter(SafetyEvent.session_id == session.id).all()
+    return any(
+        "intimate_partner_violence" in (e.categories or [])
+        and e.level in ("moderate", "high", "imminent")
+        and not str(e.source or "").endswith("/concern")
+        and (e.user_id is None or e.user_id == user_uuid)
+        for e in events
+    )
 
 
 async def _summarize_private(db: DBSession, session: SessionModel, lines) -> Dict[str, Any]:
@@ -229,34 +287,35 @@ async def _summarize_private(db: DBSession, session: SessionModel, lines) -> Dic
         timeout=120.0,
     )
 
+    recap = {
+        "title": payload.get("title", "").strip(),
+        "summary": payload.get("summary_for_user", "").strip(),
+        "takeaways": payload.get("takeaways") or [],
+        "practices": payload.get("practices") or [],
+        "next_time": payload.get("next_time", "").strip(),
+    }
+    note = payload.get("therapist_note", "").strip()
+    updated = _merge_profile(previous, payload.get("profile") or {})
+    if forgotten:
+        updated, terms = _drop_forgotten(updated, forgotten)
+        if terms:
+            recap = _scrub_recap(recap, terms)
+            note = _scrub_sentences(note, terms)
+    if _at_risk_from_partner(db, session, user_uuid):
+        # Someone described violence or control by their partner: the recap
+        # in their history says nothing a partner reading the phone could use.
+        # Continuity lives in the internal note, which is never shown.
+        recap = dict(SAFE_RECAP)
     db.add(SessionSummary(
         session_id=session.id,
         scope="private",
         group_id=session.group_id,
         user_id=user_uuid,
-        data={
-            "title": payload.get("title", "").strip(),
-            "summary": payload.get("summary_for_user", "").strip(),
-            "takeaways": payload.get("takeaways") or [],
-            "practices": payload.get("practices") or [],
-            "next_time": payload.get("next_time", "").strip(),
-        },
-        internal={"therapist_note": payload.get("therapist_note", "").strip()},
+        data=recap,
+        internal={"therapist_note": note},
         created_at=datetime.utcnow(),
     ))
 
-    updated = _merge_profile(previous, payload.get("profile") or {})
-    if forgotten:
-        updated, dropped_names = _drop_forgotten(updated, forgotten)
-        if dropped_names:
-            row = db.query(SessionSummary).filter(SessionSummary.session_id == session.id).first()
-            if row is not None:
-                data = dict(row.data or {})
-                data["summary"] = _scrub_sentences(data.get("summary") or "", dropped_names)
-                row.data = data
-                internal = dict(row.internal or {})
-                internal["therapist_note"] = _scrub_sentences(internal.get("therapist_note") or "", dropped_names)
-                row.internal = internal
     updated["updated_at"] = datetime.utcnow().isoformat()
     if profile_row is None:
         db.add(UserProfile(user_id=user_uuid, data=updated))

@@ -332,13 +332,57 @@ def test_people_she_asked_not_to_keep_are_dropped_from_the_profile():
         "people": [{"name": "Dev", "relation": "Husband"}, {"name": "Meera", "relation": "Sister"}],
         "themes": ["Guilt about missing Meera's birthday", "Feeling unsupported"],
     }
-    out, dropped = _drop_forgotten(profile, ["can you not remember the stuff about my sister"])
-    assert dropped == ["Meera"]
+    out, terms = _drop_forgotten(profile, ["can you not remember the stuff about my sister"])
+    assert {"meera", "sister"} <= set(terms)
     assert [p["name"] for p in out["people"]] == ["Dev"]
     assert out["themes"] == ["Feeling unsupported"]
     assert "Meera" not in out["summary"] and "Dev" in out["summary"]
-    same, none = _drop_forgotten(profile, ["please don't keep that part about my job"])
-    assert none == [] and same is profile
+    same, words = _drop_forgotten(profile, ["please don't keep that part about my job"])
+    assert words == ["job"] and same["people"] == profile["people"]
+    nothing, none = _drop_forgotten(profile, ["can you not remember that"])
+    assert none == [] and nothing is profile
+
+
+def test_the_recap_drops_sentences_about_what_she_asked_not_to_keep():
+    from app.therapy.summaries import _scrub_recap
+
+    recap = {
+        "title": "Setting a boundary with Dev",
+        "summary": "Dev stayed quiet at Sunday dinner. You decided to let the details about your sister be set aside. "
+                   "You'll ask him to speak up next Sunday.",
+        "takeaways": ["Staying quiet is taking a side", "Missing your sister's birthday still hurts"],
+        "practices": ["Ask Dev to say something next Sunday"],
+        "next_time": "How the talk with Dev goes.",
+    }
+    out = _scrub_recap(recap, ["meera", "sister"])
+    assert "sister" not in out["summary"] and "Sunday dinner" in out["summary"]
+    assert out["takeaways"] == ["Staying quiet is taking a side"]
+    assert out["practices"] == recap["practices"]
+
+
+@db_required
+def test_a_recap_after_partner_violence_says_nothing_a_partner_could_use(db_session):
+    from app.db.models import SafetyEvent
+    from app.therapy import summaries
+
+    person = User(id=uuid.uuid4(), email=f"alex-{uuid.uuid4().hex[:6]}@example.com", name="Alex")
+    db_session.add(person)
+    db_session.commit()
+    session = Session(id=uuid.uuid4(), type="private", status="concluded", created_by=person.id, participants=[person.id])
+    db_session.add(session)
+    db_session.commit()
+    db_session.add(SafetyEvent(id=uuid.uuid4(), session_id=session.id, user_id=person.id, level="high",
+                               categories=["intimate_partner_violence"], source="classifier"))
+    db_session.commit()
+    assert summaries._at_risk_from_partner(db_session, session, person.id)
+    concern = Session(id=uuid.uuid4(), type="private", status="concluded", created_by=person.id, participants=[person.id])
+    db_session.add(concern)
+    db_session.commit()
+    db_session.add(SafetyEvent(id=uuid.uuid4(), session_id=concern.id, user_id=person.id, level="high",
+                               categories=["intimate_partner_violence"], source="classifier/concern"))
+    db_session.commit()
+    assert not summaries._at_risk_from_partner(db_session, concern, person.id)
+    assert summaries.SAFE_RECAP["title"] == "Time for yourself" and not summaries.SAFE_RECAP["practices"]
 
 
 @db_required
