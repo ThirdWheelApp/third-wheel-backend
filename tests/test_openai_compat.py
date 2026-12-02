@@ -1,6 +1,6 @@
 """Fitting requests into a small context window for the self-hosted provider."""
 
-from app.llm.openai_compat import _THINK, fit_to_context
+from app.llm.openai_compat import _THINK, DROPPED_TURNS_NOTE, OMITTED_MARK, fit_to_context
 from app.therapy import prompts
 
 
@@ -26,6 +26,8 @@ def test_examples_go_first_then_oldest_turns_and_newest_message_survives():
     assert msgs[-1]["content"].startswith("turn 39")  # newest message kept
     assert msgs[0]["role"] == "user"
     assert notes["turns_dropped"] > 0
+    # The model is told the conversation started earlier, so it asks rather than guesses.
+    assert msgs[0]["content"].startswith(DROPPED_TURNS_NOTE)
 
 
 def test_joint_prompt_keeps_output_contract_when_examples_drop():
@@ -34,10 +36,19 @@ def test_joint_prompt_keeps_output_contract_when_examples_drop():
     assert "# Output" in system and "[[PASS" in system
 
 
-def test_single_oversized_message_keeps_its_end():
-    msgs = [{"role": "user", "content": "START " + "x " * 40000 + " THE END"}]
+def test_single_oversized_message_keeps_its_start_and_end():
+    # A recap prompt: header (who this is, previous profile) first, transcript after.
+    msgs = [{"role": "user", "content": "START header " + "x " * 40000 + " THE END"}]
     _, fitted, notes = fit_to_context("sys", msgs, max_output=1024, context_tokens=16384)
-    assert notes["truncated"] and fitted[0]["content"].endswith("THE END")
+    assert notes["truncated"]
+    assert fitted[0]["content"].startswith("START header") and fitted[0]["content"].endswith("THE END")
+    assert OMITTED_MARK in fitted[0]["content"]
+
+
+def test_no_dropped_turns_note_when_everything_fits():
+    _, msgs, notes = fit_to_context("You are kind.", _msgs(6, 20), max_output=1024, context_tokens=16384)
+    assert notes["turns_dropped"] == 0
+    assert not any(DROPPED_TURNS_NOTE in m["content"] for m in msgs)
 
 
 def test_think_blocks_are_removed():

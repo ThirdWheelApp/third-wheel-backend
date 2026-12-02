@@ -254,3 +254,52 @@ def test_opener_requests_use_continuity(db_session):
     assert request.purpose == "private_opener"
     assert request.messages[0]["role"] == "user"
     assert "1 earlier private session" in _flatten(request)
+    assert "You have talked before" in request.messages[0]["content"]
+
+
+@db_required
+def test_opener_never_implies_an_earlier_conversation_on_a_first_session(db_session):
+    """Only the case that applies is sent: a first session after the intake must
+    not be framed as a return visit, and a brand-new person gets the intro."""
+    def first_session_opener(with_intake):
+        person = User(id=uuid.uuid4(), email=f"new-{uuid.uuid4().hex[:6]}@example.com", name="Robin")
+        db_session.add(person)
+        db_session.commit()
+        if with_intake:
+            db_session.add(UserProfile(user_id=person.id, data={"intake": {"why_here": "We keep fighting about chores."}}))
+            db_session.commit()
+        session = Session(id=uuid.uuid4(), type="private", status="active", created_by=person.id, participants=[person.id])
+        db_session.add(session)
+        db_session.commit()
+        return engine.build_private_request(db_session, session, str(person.id), opener=True).messages[0]["content"]
+
+    after_intake = first_session_opener(with_intake=True)
+    assert "You have not talked before" in after_intake
+    assert "welcome them back" not in after_intake.lower()
+
+    brand_new = first_session_opener(with_intake=False)
+    assert "very first conversation" in brand_new
+    assert "AI relationship coach" in brand_new and "counselor" not in brand_new
+
+
+@db_required
+def test_after_memory_erase_the_opener_does_not_pretend_to_remember(db_session):
+    """Erasing memory removes the profile and recaps but not the session rows.
+    The guide must not be told to 'pick up a thread' it no longer has."""
+    person = User(id=uuid.uuid4(), email=f"erased-{uuid.uuid4().hex[:6]}@example.com", name="Priya")
+    db_session.add(person)
+    db_session.commit()
+    for _ in range(3):
+        db_session.add(Session(id=uuid.uuid4(), type="private", status="concluded",
+                               created_by=person.id, participants=[person.id]))
+    db_session.commit()
+    session = Session(id=uuid.uuid4(), type="private", status="active", created_by=person.id, participants=[person.id])
+    db_session.add(session)
+    db_session.commit()
+    request = engine.build_private_request(db_session, session, str(person.id), opener=True)
+    instruction = request.messages[0]["content"]
+    assert "no notes from those conversations" in instruction
+    assert "You have talked before" not in instruction
+    context = _flatten(request)
+    assert "earlier private session(s)" not in context
+    assert "you have no notes from those conversations" in context

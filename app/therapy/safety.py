@@ -397,6 +397,10 @@ def crisis_resources_block() -> str:
         line("Sexual assault", "sexual_violence"),
         line("A child at risk", "child_safety"),
         line("Overdose, poisoning or substance use", "substance_crisis"),
+        # Verified on ncpgambling.org (2026-12-01). The old 1-800-GAMBLER number
+        # is no longer the national helpline; models still remember it.
+        "- Gambling problems (support line, not a crisis line): National Problem Gambling Helpline: "
+        "call or text 1-800-MY-RESET (1-800-697-3738), 24/7, free and confidential; chat at ncpgambling.org/chat",
         f"- Outside the United States: {_INTERNATIONAL['detail']}",
     ]
     return '<crisis_resources country="US">\n' + "\n".join(lines) + "\n</crisis_resources>"

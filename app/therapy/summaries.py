@@ -42,6 +42,52 @@ def _public_profile_view(profile: Dict[str, Any]) -> Dict[str, Any]:
     return {k: profile.get(k) for k in PROFILE_KEYS if profile.get(k)}
 
 
+LIST_CAP = 6
+
+
+def _merge_list(new: Any, old: Any, cap: int = LIST_CAP) -> list:
+    """New items first, then earlier ones the writer left out, without duplicates."""
+    out, seen = [], set()
+    for item in list(new or []) + list(old or []):
+        key = str(item).strip().lower()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(item)
+    return out[:cap]
+
+
+def _merge_people(new: Any, old: Any) -> list:
+    """Merge by name: an updated entry replaces the old one; people not mentioned
+    this time are kept (a short session must not erase someone)."""
+    merged: Dict[str, Dict[str, Any]] = {}
+    order: list = []
+    for person in list(old or []) + list(new or []):
+        if not isinstance(person, dict) or not str(person.get("name") or "").strip():
+            continue
+        key = str(person["name"]).strip().lower()
+        if key not in merged:
+            order.append(key)
+        merged[key] = {**merged.get(key, {}), **{k: v for k, v in person.items() if v}}
+    return [merged[k] for k in order][:12]
+
+
+def _merge_profile(previous: Dict[str, Any], new_profile: Dict[str, Any]) -> Dict[str, Any]:
+    """Fold the writer's profile into the previous one without losing facts.
+    The writer is asked to keep earlier facts; this enforces it for lists and
+    people, which smaller models tend to rewrite from the latest session only."""
+    updated = dict(previous)
+    if new_profile.get("summary"):
+        updated["summary"] = new_profile["summary"]
+    for key in ("goals", "themes", "what_helps", "identity_notes"):
+        merged = _merge_list(new_profile.get(key), previous.get(key))
+        if merged:
+            updated[key] = merged
+    people = _merge_people(new_profile.get("people"), previous.get("people"))
+    if people:
+        updated["people"] = people
+    return updated
+
+
 async def summarize_session(db: DBSession, session: SessionModel) -> Dict[str, Any]:
     """Create the recap and memory updates for an ended session. Never raises."""
     if db.query(SessionSummary).filter(SessionSummary.session_id == session.id).first():
@@ -117,11 +163,7 @@ async def _summarize_private(db: DBSession, session: SessionModel, lines) -> Dic
         created_at=datetime.utcnow(),
     ))
 
-    updated = dict(previous)
-    new_profile = payload.get("profile") or {}
-    for key in PROFILE_KEYS:
-        if new_profile.get(key):
-            updated[key] = new_profile[key]
+    updated = _merge_profile(previous, payload.get("profile") or {})
     updated["updated_at"] = datetime.utcnow().isoformat()
     if profile_row is None:
         db.add(UserProfile(user_id=user_uuid, data=updated))

@@ -345,13 +345,15 @@ def _bullets(items: List[Any], limit: int = 6) -> str:
     return "\n".join(f"- {i}" for i in cleaned[:limit])
 
 
-def _render_summary(entry: Dict[str, Any], include_note: bool) -> str:
+def _render_summary(entry: Dict[str, Any], include_note: bool, include_thread: bool = True) -> str:
     parts = [f"{entry.get('title') or 'Session'} ({entry.get('when', 'earlier')})"]
     if entry.get("summary"):
         parts.append(f"  Recap: {entry['summary']}")
     if entry.get("practices"):
         parts.append("  Practices agreed: " + "; ".join(map(str, entry["practices"][:3])))
-    if entry.get("next_time"):
+    # Only the newest session's open thread is offered, so an opener doesn't
+    # reopen something a later session already covered.
+    if include_thread and entry.get("next_time"):
         parts.append(f"  Thread to pick up: {entry['next_time']}")
     if include_note and entry.get("therapist_note"):
         parts.append(f"  Your note: {entry['therapist_note']}")
@@ -363,6 +365,12 @@ def _render_tasks(tasks: List[Dict[str, Any]]) -> str:
         f"- {t['title']} ({t['who']}; {t['frequency'] or 'ongoing'}; progress {t['progress']}; {t['status']})"
         for t in tasks
     )
+
+
+def has_notes(ctx: PrivateContext) -> bool:
+    """Whether the guide remembers anything about earlier conversations."""
+    profile = ctx.profile or {}
+    return bool(ctx.private_summaries or ctx.joint_summaries or profile.get("summary") or ctx.legacy_notes)
 
 
 def render_private_context(ctx: PrivateContext) -> str:
@@ -384,6 +392,14 @@ def render_private_context(ctx: PrivateContext) -> str:
 
     if ctx.prior_private_sessions == 0:
         lines.append("History: this is your first private session with this client.")
+    elif not has_notes(ctx):
+        # Earlier sessions exist but nothing is remembered from them (the person
+        # erased their memory, or the recap isn't ready yet).
+        lines.append(
+            "History: you've talked before, but you have no notes from those conversations. "
+            "Don't refer to anything from earlier sessions or say you remember them; start fresh "
+            "and let them tell you what matters."
+        )
     else:
         lines.append(
             f"History: {ctx.prior_private_sessions} earlier private session(s); "
@@ -447,7 +463,10 @@ def render_private_context(ctx: PrivateContext) -> str:
     if ctx.private_summaries:
         sections.append(
             "Recent private sessions (newest first):\n"
-            + "\n".join(_render_summary(s, include_note=True) for s in ctx.private_summaries)
+            + "\n".join(
+                _render_summary(s, include_note=True, include_thread=(i == 0))
+                for i, s in enumerate(ctx.private_summaries)
+            )
         )
     if ctx.joint_summaries:
         sections.append(

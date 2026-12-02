@@ -68,7 +68,17 @@ def build_private_request(
     ctx = memory.load_private_context(db, session, user_id)
     lines = load_lines(db, session.id)
     if opener:
-        messages = [{"role": "user", "content": prompts.PRIVATE_OPENER_INSTRUCTION}]
+        # "Returning" only when there are notes to return to: after the person
+        # erases their memory, earlier sessions still exist but nothing is known.
+        if memory.has_notes(ctx):
+            case = "returning"
+        elif ctx.prior_private_sessions:
+            case = "fresh_start"
+        elif (ctx.profile or {}).get("intake"):
+            case = "after_intake"
+        else:
+            case = "first"
+        messages = [{"role": "user", "content": prompts.private_opener_instruction(case)}]
         purpose = "private_opener"
     else:
         messages = transcript.private_turns(lines)

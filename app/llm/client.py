@@ -201,6 +201,11 @@ def _log_result(result: LLMResult) -> None:
 
 
 
+# Read timeout for streamed replies from the self-hosted model (time to first
+# token can exceed a minute while other requests are queued on the GPU).
+SELF_HOSTED_STREAM_TIMEOUT_S = 90.0
+
+
 def _fallback_ready() -> bool:
     return bool(
         settings.LLM_FALLBACK_TO_OPENAI_COMPAT
@@ -220,6 +225,10 @@ async def _compat_complete(
     from app.llm import openai_compat
 
     started = time.perf_counter()
+    # Replies get the self-hosted floor (a busy GPU queues requests); the safety
+    # classifier keeps its own bound because a reply hold waits on it.
+    if not purpose.startswith("safety"):
+        timeout = max(timeout, SELF_HOSTED_STREAM_TIMEOUT_S)
     try:
         out = await openai_compat.complete(
             system=system, messages=messages, max_tokens=max_tokens,
@@ -436,7 +445,9 @@ class TextStream:
             try:
                 async for chunk in openai_compat.stream(
                     system=self.system, messages=self.messages, max_tokens=self.max_tokens,
-                    timeout=self.timeout, final=final,
+                    # The self-hosted model shares a GPU: the first token can take
+                    # well over the Anthropic read timeout when it is busy.
+                    timeout=max(self.timeout, SELF_HOSTED_STREAM_TIMEOUT_S), final=final,
                 ):
                     self.text += chunk
                     yield chunk

@@ -32,11 +32,23 @@ from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-CHARS_PER_TOKEN = 3.2          # conservative for English with a BPE tokenizer
+# Measured on the self-hosted Qwen: about 4.2 to 4.4 characters per token for
+# English chat (2026-12-02 long-session test). 3.9 keeps a margin; the old 3.2
+# overcounted by about a third and dropped conversation turns far too early.
+CHARS_PER_TOKEN = 3.9
 SAFETY_MARGIN_TOKENS = 512
 _THINK = re.compile(r"<think>.*?</think>\s*", re.S | re.I)
 _EXAMPLES_XML = re.compile(r"\n?<examples>.*?</examples>\n?", re.S)
 _EXAMPLES_MD = re.compile(r"\n# Examples\n.*?(?=\n# Output\b)", re.S)
+# Put in front of the first remaining turn when older turns had to be dropped,
+# so the model knows the conversation started earlier and doesn't invent or
+# deny what it can no longer see.
+DROPPED_TURNS_NOTE = (
+    "(Earlier messages in this conversation aren't shown here because it has run long. "
+    "If they mention something you can't see, say you can't see that part of the conversation "
+    "right now and ask them to remind you. Never guess, and never say they didn't mention it.)\n\n"
+)
+OMITTED_MARK = "\n\n[... part of this text omitted for length ...]\n\n"
 
 _semaphore: Optional[asyncio.Semaphore] = None
 
@@ -101,10 +113,17 @@ def fit_to_context(
         while len(msgs) > 1 and msgs[0]["role"] != "user":
             msgs.pop(0)
             notes["turns_dropped"] += 1
+    if notes["turns_dropped"] and msgs and msgs[0]["role"] == "user":
+        msgs[0]["content"] = DROPPED_TURNS_NOTE + msgs[0]["content"]
     if total() > budget and msgs:
-        room_chars = int((budget - _estimate(system)) * CHARS_PER_TOKEN) - 64
-        if room_chars > 200:
-            msgs[-1]["content"] = "[earlier part omitted]\n" + msgs[-1]["content"][-room_chars:]
+        # One oversized message (a recap prompt with a long transcript): keep its
+        # beginning (who this is, their previous profile) and its end (the most
+        # recent part) and cut the middle, never the head.
+        room_chars = int((budget - _estimate(system)) * CHARS_PER_TOKEN) - 64 - len(OMITTED_MARK)
+        content = msgs[-1]["content"]
+        if room_chars > 200 and len(content) > room_chars:
+            head = int(room_chars * 0.4)
+            msgs[-1]["content"] = content[:head] + OMITTED_MARK + content[-(room_chars - head):]
             notes["truncated"] = True
     return system, msgs, notes
 
