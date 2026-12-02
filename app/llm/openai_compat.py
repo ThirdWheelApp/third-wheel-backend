@@ -51,10 +51,18 @@ DROPPED_TURNS_NOTE = (
 OMITTED_MARK = "\n\n[... part of this text omitted for length ...]\n\n"
 
 _semaphore: Optional[asyncio.Semaphore] = None
+_priority_semaphore: Optional[asyncio.Semaphore] = None
 
 
-def _gate() -> asyncio.Semaphore:
-    global _semaphore
+def _gate(priority: bool = False) -> asyncio.Semaphore:
+    """Concurrency limit for the shared model. Safety checks get their own lane
+    so a person's reply is never held waiting for the classifier to queue
+    behind other people's replies."""
+    global _semaphore, _priority_semaphore
+    if priority:
+        if _priority_semaphore is None:
+            _priority_semaphore = asyncio.Semaphore(2)
+        return _priority_semaphore
     if _semaphore is None:
         _semaphore = asyncio.Semaphore(max(1, settings.OPENAI_COMPAT_MAX_CONCURRENCY))
     return _semaphore
@@ -181,11 +189,13 @@ def _stop_reason(finish: Optional[str]) -> Optional[str]:
     return {"stop": "end_turn", "length": "max_tokens"}.get(finish or "", finish)
 
 
-async def _post_with_retries(body: Dict[str, Any], *, timeout: float, max_retries: int) -> Dict[str, Any]:
+async def _post_with_retries(
+    body: Dict[str, Any], *, timeout: float, max_retries: int, priority: bool = False,
+) -> Dict[str, Any]:
     last: Optional[Exception] = None
     for attempt in range(max_retries + 1):
         try:
-            async with _gate():
+            async with _gate(priority):
                 async with httpx.AsyncClient(timeout=timeout) as client:
                     response = await client.post(_url(), headers=_headers(), json=body)
             if response.status_code == 200:
@@ -208,10 +218,11 @@ async def complete(
     timeout: float,
     max_retries: int,
     schema: Optional[Dict[str, Any]] = None,
+    priority: bool = False,
 ) -> Dict[str, Any]:
     """Non-streaming completion: {"text", "stop_reason", "input_tokens", "output_tokens", "notes"}."""
     body, notes = _payload(system=system, messages=messages, max_tokens=max_tokens, stream=False, schema=schema)
-    data = await _post_with_retries(body, timeout=timeout, max_retries=max_retries)
+    data = await _post_with_retries(body, timeout=timeout, max_retries=max_retries, priority=priority)
     choice = (data.get("choices") or [{}])[0]
     usage = data.get("usage") or {}
     return {

@@ -22,10 +22,12 @@ from sqlalchemy.orm import Session as DBSession
 
 from app.db.models import Group, JointGateHold, SafetyEvent, Session as SessionModel, UserProfile
 
+# One message for every reason (setup not finished, a cooldown, a safety
+# pause), worded so it points at nobody: it must not send one partner looking
+# for what the other "hasn't done" or "said".
 CLOSED_MESSAGE = (
-    "Joint sessions aren't open right now. Thirdwheel opens them when both partners' one-on-one check-ins and "
-    "readiness steps are complete, and it sometimes suggests more one-on-one time first. Your private space is "
-    "open as usual."
+    "Joint sessions aren't open right now. Thirdwheel sometimes pauses them and suggests some one-on-one time "
+    "first; it isn't a judgment about either of you. Your private space is open as usual."
 )
 
 # Categories that make a shared session unsafe or unfair for one partner.
@@ -77,9 +79,13 @@ def check(db: DBSession, group: Group, *, now: Optional[datetime] = None) -> Gat
             .filter(SafetyEvent.user_id == user_id, SafetyEvent.created_at >= now - timedelta(days=SAFETY_HOLD_DAYS))
             .all()
         )
-        if any(INTERPERSONAL & set(event.categories or []) for event in recent):
+        interpersonal = [event for event in recent if INTERPERSONAL & set(event.categories or [])]
+        if interpersonal:
             reason = "safety"
-            at_risk.append(str(user_id))
+            # Someone who described hurting, threatening or monitoring their
+            # partner pauses joint sessions too, but isn't the person at risk.
+            if any(not str(event.source or "").endswith("/concern") for event in interpersonal):
+                at_risk.append(str(user_id))
 
     hold = (
         db.query(JointGateHold)

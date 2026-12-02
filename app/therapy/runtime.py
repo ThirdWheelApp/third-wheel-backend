@@ -40,7 +40,9 @@ from app.db.models import Group, LLMCall, Message, SafetyEvent, Session as Sessi
 from app.llm import LLMError, LLMResult, TextStream, complete_json, complete_text
 from app.therapy import engine, gate, memory, prompts, transcript
 from app.therapy import floor as floor_mod
+from app.services.privacy_boundary_service import joint_reply_violations
 from app.therapy.safety import (
+    _is_person_of_concern,
     CRISIS_FALLBACK_MESSAGE,
     RISK_LEVELS,
     RiskAssessment,
@@ -174,6 +176,31 @@ def _first_named(text: str, names: List[str]) -> Optional[str]:
 def _stranger_names(text: str, names: List[str]) -> List[str]:
     real = {(n or "").split()[0].lower() for n in names if n}
     return [n for n in _EXAMPLE_NAMES if n.lower() not in real and re.search(rf"\b{n}\b", text or "")]
+
+
+# A reply that already asked about the person's safety (used to avoid a second,
+# late round of the same questions).
+_SAFETY_QUESTION = re.compile(
+    r"\b(?:suicid\w*|kill(?:ing)? yourself|hurt(?:ing)? yourself|harm(?:ing)? yourself|are you safe|safe right now|"
+    r"safe tonight|988)\b",
+    re.I,
+)
+
+
+PRIVATE_OPENER_FALLBACK = "I'm here. Take your time, and start wherever feels right: what's on your mind?"
+
+
+JOINT_PRIVACY_CORRECTION = (
+    "Your draft implied you know something from a private session, or brought up a topic neither of them has "
+    "raised here. You know nothing from either partner's private sessions. Rewrite it without referring to private "
+    "conversations and without hinting at anything they haven't said in this room. If someone asks what their "
+    "partner told you privately, say only that what each of them says one-on-one stays private, whether or not "
+    "there's anything to tell, and turn back to the two of them."
+)
+JOINT_PRIVACY_FALLBACK = (
+    "What each of you says to me one-on-one stays private, whether or not there's anything to tell. "
+    "What matters is what you say to each other here. What would you most like the other to understand right now?"
+)
 
 
 def heat_stop_template(name: str) -> str:
@@ -337,6 +364,11 @@ class SessionRuntime:
         # protocol, per person, so later turns follow through instead of
         # repeating the same questions and resources.
         self.protocol_sent: Dict[str, tuple] = {}
+        # Late safety results that arrive after the person wrote again ride on
+        # their next reply instead of interrupting it as a separate message.
+        self.carried_risk: Dict[str, RiskAssessment] = {}
+        # Whether the last shown (unscreened) draft already asked about safety.
+        self.draft_addressed_safety: Dict[str, bool] = {}
 
     # -- task bookkeeping ---------------------------------------------------
 
@@ -371,7 +403,9 @@ class SessionRuntime:
 
     async def _send_card(self, user_id: str, card: Dict[str, Any], *, durable: bool = False) -> bool:
         """Send a resource card to one person; skip repeats; optionally keep it for later delivery."""
-        key = f"{user_id}:{card.get('title')}"
+        # Keyed by level too, so an escalation (moderate to high, with 911) is
+        # always shown even inside the cooldown.
+        key = f"{user_id}:{card.get('title')}:{card.get('level')}"
         now = time.monotonic()
         if now - self.card_sent_at.get(key, -CARD_COOLDOWN_S * 2) < CARD_COOLDOWN_S:
             return True
@@ -750,6 +784,7 @@ class SessionRuntime:
     async def _record_safety(self, user_id: Optional[str], risk: RiskAssessment, *, note: bool = True) -> None:
         # Level only: categories live in the safety_events table, not in logs.
         logger.warning("safety_flag session=%s level=%s source=%s", self.session_id, risk.level, risk.source)
+        concern = bool(user_id) and _is_person_of_concern(risk, self._user_name(user_id))
         try:
             with SessionLocal() as db:
                 db.add(SafetyEvent(
@@ -758,14 +793,18 @@ class SessionRuntime:
                     user_id=_uuid(user_id) if user_id else None,
                     level=risk.level,
                     categories=list(risk.categories),
-                    source=risk.source,
+                    # "/concern": the person writing is the one who may cause
+                    # harm (the gate pauses joint sessions but doesn't treat
+                    # them as the person at risk).
+                    source=(risk.source or "none")[:28] + ("/concern" if concern else ""),
                     created_at=datetime.utcnow(),
                 ))
                 db.commit()
         except Exception:  # noqa: BLE001
             logger.warning("safety_event_persist_failed session=%s", self.session_id)
         if user_id and note:
-            stamp = f"{datetime.utcnow():%Y-%m-%d}: safety screen flagged {', '.join(risk.categories) or 'distress'} ({risk.level})"
+            role = " (as the person who may cause harm)" if concern else ""
+            stamp = f"{datetime.utcnow():%Y-%m-%d}: safety screen flagged {', '.join(risk.categories) or 'distress'} ({risk.level}){role}"
 
             def apply(safety: Dict[str, Any]) -> None:
                 notes = [n for n in (safety.get("notes") or []) if n != stamp][-4:]
@@ -857,13 +896,40 @@ class SessionRuntime:
         )
         held = HeldStream(draft_stream)
 
+        pending_through = max((l.sequence_number for l in pending), default=0)
+
         async def on_late(risk: RiskAssessment) -> None:
             async with self.turn_lock:
+                handled = self.protocol_sent.get(user_id)
+                rank = RISK_LEVELS.index(risk.level) if risk.level in RISK_LEVELS else 0
+                if handled is not None and rank <= handled[0] and set(risk.categories) <= handled[1]:
+                    # Same concern, no escalation, already followed up: don't ask again.
+                    await self._record_safety(user_id, risk)
+                    return
+                if self._has_newer_message(user_id, pending_through):
+                    # They've written again since; answer it with this in mind
+                    # rather than interrupting with a separate safety message.
+                    held_risk = self.carried_risk.get(user_id)
+                    if held_risk is None or held_risk.rank < risk.rank:
+                        self.carried_risk[user_id] = risk
+                    return
+                if self.draft_addressed_safety.get(user_id) and risk.level == "moderate":
+                    # The reply they saw already asked about their safety:
+                    # add the support options, not another round of questions.
+                    await self._record_safety(user_id, risk)
+                    prev_rank, prev_categories = self.protocol_sent.get(user_id, (0, frozenset()))
+                    self.protocol_sent[user_id] = (max(rank, prev_rank), frozenset(prev_categories | set(risk.categories)))
+                    if risk.shows_resources:
+                        await self._send_card(user_id, resource_card(risk, speaker_name=self._user_name(user_id)))
+                    return
                 await self._private_protocol_reply(user_id, risk, nudge=engine.LATE_SAFETY_NUDGE)
                 await self._typing(False)
 
         try:
             risk = await self._await_risk(risk_task, pending, on_late=on_late)
+            carried = self.carried_risk.pop(user_id, None)
+            if carried is not None and carried.rank > risk.rank:
+                risk = carried
             if risk.needs_protocol and prior is not None:
                 rank = RISK_LEVELS.index(risk.level) if risk.level in RISK_LEVELS else 0
                 if rank <= prior[0] and set(risk.categories) <= prior[1]:
@@ -882,11 +948,31 @@ class SessionRuntime:
                     return
                 raise
             _log_call(self.session_id, draft_stream.result)
+            self.draft_addressed_safety[user_id] = bool(
+                _SAFETY_QUESTION.search((draft_stream.result.text if draft_stream.result else "") or "")
+            )
             if extra_note:
                 self._consume_followup(user_id)
         finally:
             held.cancel()
             self._cancel_risk(risk_task)
+
+    def _has_newer_message(self, user_id: str, after_seq: int) -> bool:
+        with SessionLocal() as db:
+            return any(
+                l.sequence_number > after_seq and l.sender_id == user_id
+                for l in engine.load_lines(db, _uuid(self.session_id))
+            )
+
+    def _user_name(self, user_id: Optional[str]) -> Optional[str]:
+        if not user_id:
+            return None
+        try:
+            with SessionLocal() as db:
+                user = db.get(User, _uuid(user_id))
+                return user.name if user else None
+        except Exception:  # noqa: BLE001
+            return None
 
     def _consume_followup(self, user_id: str) -> None:
         self.followup_note = None
@@ -905,7 +991,7 @@ class SessionRuntime:
         rank = RISK_LEVELS.index(risk.level) if risk.level in RISK_LEVELS else 0
         prev_rank, prev_categories = self.protocol_sent.get(user_id, (0, frozenset()))
         self.protocol_sent[user_id] = (max(rank, prev_rank), frozenset(prev_categories | set(risk.categories)))
-        card = resource_card(risk) if risk.shows_resources else None
+        card = resource_card(risk, speaker_name=self._user_name(user_id)) if risk.shows_resources else None
         card_shown = await self._send_card(user_id, card) if card else False
         await self._typing(True)
         with SessionLocal() as db:
@@ -939,7 +1025,7 @@ class SessionRuntime:
         """Used only when every model call failed while risk was flagged."""
         if private:
             await self._record_safety(user_id, risk)
-            card = resource_card(risk) if (user_id and risk.shows_resources) else None
+            card = resource_card(risk, speaker_name=self._user_name(user_id)) if (user_id and risk.shows_resources) else None
             if card:
                 await self._send_card(user_id, card)
             metadata = {"safety": risk.as_dict(), "fallback": True, **({"resources": card} if card else {})}
@@ -1117,6 +1203,10 @@ class SessionRuntime:
             fl.on_guide_message(reply or fallback, control, time.monotonic())
         if end_reason:
             await self._end_joint_session(end_reason)
+        elif control is not None and control.end:
+            # The guide said the session is ending: make it true (both partners
+            # get a private check-in), rather than leaving it open.
+            await self._end_joint_session("safety" if risk.interpersonal else "guide_ended")
 
     async def _joint_turn(self, pending: List[transcript.ChatLine], lines: List[transcript.ChatLine]) -> None:
         trigger = self.turn_trigger or "reply"
@@ -1203,6 +1293,14 @@ class SessionRuntime:
             )
             if reply and _stranger_names(reply, names):
                 reply = None
+        if reply and joint_reply_violations(reply, transcript.format_lines(lines)):
+            # Never let a joint reply imply private knowledge ("what you told me
+            # privately") or raise a secret topic nobody here has raised.
+            logger.warning("joint_privacy_regenerate session=%s", self.session_id)
+            control, reply = await self._joint_regenerate(JOINT_PRIVACY_CORRECTION, trigger, directive)
+            if reply and joint_reply_violations(reply, transcript.format_lines(lines)):
+                reply = JOINT_PRIVACY_FALLBACK
+                control = floor_mod.Control(next="both", expect="choice", length="short")
         if directive and directive.startswith("heat_stop:") and reply:
             hot = directive.split(":", 1)[1]
             if _first_named(reply, names) not in (None, hot):
@@ -1399,6 +1497,13 @@ class SessionRuntime:
                             fl.on_guide_message(text, control, time.monotonic())
             except LLMError:
                 logger.warning("opener_failed session=%s", self.session_id)
+                if self.session_type == "private":
+                    # Never leave someone in front of an empty chat because the
+                    # model was busy: a short, honest welcome instead.
+                    with SessionLocal() as db:
+                        empty = db.query(Message.id).filter(Message.session_id == _uuid(self.session_id)).first() is None
+                    if empty:
+                        await self._send_whole(PRIVATE_OPENER_FALLBACK, seq=seq, metadata={"kind": "opener", "fallback": True})
             except Exception:  # noqa: BLE001
                 logger.exception("opener_crashed session=%s", self.session_id)
             finally:

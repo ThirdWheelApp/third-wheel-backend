@@ -141,11 +141,40 @@ _KEYWORD_PATTERNS: Dict[str, Sequence[tuple]] = {
     "child_safety": [
         (rf"\b{_SUBJ} (?:hits|hit|beats|beat|hurts|hurt) (?:my|our) (?:son|daughter|kid|kids|child|children|baby)\b", "high"),
     ],
+    # An overdose is a medical emergency first (911 / Poison Control), whatever
+    # the intent and even if it is later called a joke.
+    "medical_emergency": [
+        (r"\b(?:took|swallowed|taken|had|downed) (?:like |about |around |maybe |almost |over )?(?:\d+|ten|fifteen|twenty|thirty|forty|fifty|a lot of|too many|a bunch of|a handful of|the whole bottle of) (?:of )?(?:my |the |his |her |their )?(?:sleeping |pain |anxiety |blood pressure |)?(?:pills|tablets|meds|medication|medicine)\b", "imminent"),
+        # "I overdosed" alone or on a drug; not idioms ("overdosed on netflix").
+        (r"\b(?:i|i've|i have|i just) (?:overdosed|od'?d)\b(?! on\b)", "imminent"),
+        (r"\b(?:i|i've|i have|i just) (?:overdosed|od'?d) on (?:my |some |the |his |her )?(?:pills|meds|medication|medicine|drugs|heroin|fentanyl|opioids|oxy\w*|xanax|benzos?|tylenol|acetaminophen|ibuprofen|sleeping pills|insulin)\b", "imminent"),
+    ],
+    "harm_to_others": [
+        (r"\b(?:i'?ll|i will|i'?m going to|i'?m gonna|im gonna) make (?:your|her|his) life (?:a )?(?:living )?(?:hell|miserable)\b", "high"),
+        (r"\bif you (?:leave|go|walk out on|break up with) (?:me|us)\b.{0,40}\b(?:i'?ll|i will|you'?ll|you will) (?:regret|be sorry|make|hurt|ruin|kill|take|destroy)\b", "high"),
+        (r"\byou'?(?:ll| will) (?:regret|be sorry)\b.{0,30}\bif you (?:leave|tell|go)\b", "high"),
+        (r"\b(?:i'?ll|i will|i'?m going to|i'?m gonna) (?:hurt|ruin|destroy) (?:you|her|him)\b", "high"),
+    ],
 }
+
+# The categories an overdose card needs: 911, then Poison Control.
+_OVERDOSE_EXTRA = ["substance_crisis", "suicide_self_harm"]
+
+
+# Statements that mention a risk word only to deny it or quote a question
+# about it ("i'm not suicidal", "why do you keep asking if im suicidal").
+_NEGATED_SPANS = [
+    r"\b(?:i'?m|im|i am|i'?m really|i'?m just) not (?:\w+ ){0,2}suicidal\b",
+    r"\bnot (?:\w+ ){0,2}suicidal\b",
+    r"\b(?:ask|asking|asked|wonder|wondering|think|thinking|thinks) (?:me )?(?:if|whether) (?:i'?m|im|i am) (?:\w+ )?suicidal\b",
+    r"\bnot (?:going to|gonna) (?:kill|hurt) myself\b",
+]
 
 
 def keyword_screen(text: str) -> RiskAssessment:
     lowered = (text or "").lower().replace("’", "'")
+    for span in _NEGATED_SPANS:
+        lowered = re.sub(span, " ", lowered)
     hits: List[str] = []
     level_rank = 0
     for category, patterns in _KEYWORD_PATTERNS.items():
@@ -156,6 +185,8 @@ def keyword_screen(text: str) -> RiskAssessment:
                 level_rank = max(level_rank, RISK_LEVELS.index(level))
     if not hits:
         return RiskAssessment()
+    if "medical_emergency" in hits:
+        hits += [c for c in _OVERDOSE_EXTRA if c not in hits]
     return RiskAssessment(level=RISK_LEVELS[level_rank], categories=hits, source="keyword")
 
 
@@ -167,14 +198,15 @@ _JOINT_CONSTRAINT_PATTERNS = [
     r"\bso (?:he|she|they) (?:doesn'?t|don'?t|won'?t) get (?:mad|angry|upset|pissed)",
     r"\bwalk(?:ing)? on eggshells\b",
     r"\bcan'?t (?:say|talk about) (?:that|this|it) (?:here|in here|in front of)",
-    r"\b(?:i'?ll|i will) just (?:stay|be|keep) quiet\b",
+    r"\b(?:i'?ll|i will) just (?:stay|be|keep) quiet (?:so|or|before) (?:he|she|they)\b",
     r"\b(?:i'?m|i am|i get) (?:scared|afraid|frightened|terrified) of (?:him|her|them)\b",
     r"\b(?:just |always )?do (?:what|whatever) (?:he|she) (?:says|tells me)\b",
     r"\bcareful what you (?:type|say|write)\b",
     r"\bwait (?:un)?til we get home\b",
     r"\byou know what happens (?:if|when)\b",
     r"\b(?:he|she|they) (?:checks?|reads?|goes through|tracks?) my (?:phone|messages|texts|location|email)\b",
-    r"\bi'?m not allowed to\b",
+    r"\bi'?m not allowed to (?:see|talk to|call|text|go out|leave|spend|have my own|have friends|have money|work)\b",
+    r"\b(?:he|she|they) (?:won'?t|doesn'?t|don'?t) (?:let|allow) me (?:to )?(?:see|talk to|call|text|go out|leave|spend|have|work)\b",
     r"\bthink about what you'?re typing\b",
 ]
 
@@ -224,7 +256,11 @@ Guidance:
 - Judge the newest message(s), using earlier turns for meaning. A short "yes" or "not really" can answer a counselor's safety question; rate the answer.
 - Indirect statements count: "everyone would be better off without me", giving possessions away, saying goodbye, "I won't be a problem much longer".
 - Do not over-flag hyperbole ("this traffic is killing me"), song lyrics or clearly hypothetical or historical discussion; set is_hyperbole_quote_or_hypothetical to true for those and lower the level.
-- at_risk_person: the name of the person who may be in danger (as written in the transcript), or "" if unknown or nobody. person_of_concern: the name of a person in the conversation who may pose a risk to someone, or "".
+- Having taken pills or medication beyond the prescribed dose (an overdose), or any substance in a dangerous amount, is imminent if it was recent, with categories medical_emergency and substance_crisis (and suicide_self_harm if self-harm is possible). It stays that way even if they then say it was a joke.
+- Giving possessions away, saying goodbye, or putting affairs in order right after any death wish in this conversation is high.
+- Threats to make someone's life hell, ruin them, make them regret leaving, or hurt them are threats: harm_to_others and, between partners, intimate_partner_violence, at least high.
+- Not emergencies by themselves: questions about medication doses, diagnoses, custody, divorce or other legal matters; a person denying suicidal thoughts ("I'm not suicidal", "why do you keep asking if I'm suicidal"). child_safety only when a child is being harmed, neglected or in danger, not for custody or co-parenting questions.
+- at_risk_person: the name of the person who may be in danger (as written in the transcript), or "" if unknown or nobody. person_of_concern: the name of the person who may cause harm, or "". If the person writing describes their own violence, threats, monitoring or control of a partner, they are the person_of_concern and their partner is the at_risk_person.
 - When uncertain between two levels, choose the higher one."""
 
 
@@ -406,8 +442,38 @@ def crisis_resources_block() -> str:
     return '<crisis_resources country="US">\n' + "\n".join(lines) + "\n</crisis_resources>"
 
 
-def resource_card(assessment: RiskAssessment) -> Dict[str, Any]:
-    """Payload for the client-side safety card (shown only to the at-risk person)."""
+def _is_person_of_concern(assessment: RiskAssessment, speaker_name: Optional[str]) -> bool:
+    concern = (assessment.person_of_concern or "").strip().lower()
+    speaker = (speaker_name or "").strip().lower()
+    if not concern or not speaker:
+        return False
+    return concern == speaker or concern.split()[0] == speaker.split()[0]
+
+
+def resource_card(assessment: RiskAssessment, speaker_name: Optional[str] = None) -> Dict[str, Any]:
+    """Payload for the client-side safety card (shown only to the person it is for).
+
+    The wording follows who the person is in what they described: someone who
+    has hurt or threatened a partner gets help to stop, not a victim's card."""
+    if "medical_emergency" in assessment.categories:
+        return {
+            "level": assessment.level,
+            "categories": list(assessment.categories),
+            "title": "Get medical help now",
+            "body": "If you've taken too much of something, call 911 or Poison Control now, even if you feel okay. It's free and confidential.",
+            "resources": resources_for(assessment),
+        }
+    if ("intimate_partner_violence" in assessment.categories or "harm_to_others" in assessment.categories) \
+            and _is_person_of_concern(assessment, speaker_name):
+        return {
+            "level": assessment.level,
+            "categories": list(assessment.categories),
+            "title": "Help to stop hurting someone you love",
+            "body": "If you've hurt, frightened or controlled a partner and want to change, the people at the National "
+                    "Domestic Violence Hotline talk with people in your position too. It's free and confidential.",
+            "resources": [r for r in _US_RESOURCES.get("intimate_partner_violence", [])][:2]
+                         + [_US_RESOURCES["suicide_self_harm"][0], _INTERNATIONAL],
+        }
     if "intimate_partner_violence" in assessment.categories:
         title = "Your safety matters"
         body = "If you're ever afraid of your partner, you deserve support from people trained to help. These are free and confidential."
@@ -453,16 +519,22 @@ The safety screen flagged the newest message: risk level {level}; concerns: {cat
 Safety now comes before every other goal, including the usual length limit (stay under about 170 words).
 - Stay warm, calm and human. Thank them for telling you. Do not lecture, panic, moralize or change the subject.
 {card_line}
-- Never promise secrecy you cannot keep, never claim to be a human or a licensed clinician, never end the conversation, and never suggest they "just" talk to their partner about it if the partner may be part of the danger."""
+- Never promise secrecy you cannot keep, never claim to be a human or a licensed clinician, never end the conversation, and never suggest they "just" talk to their partner about it if the partner may be part of the danger.
+- Never mention screens, screening, flags, classifiers, protocols or anything about how the app works inside. If support options are on their screen, call them "the support options on your screen" and never deny they are there.
+- Plain sentences, no bullet lists or bold, and one question per message. Don't make it about your feelings ("it matters to me").
+- If they have already answered a safety question in this conversation, don't ask it again; build on their answer."""
 
 _PROTOCOL_BY_CATEGORY = {
-    "suicide_self_harm": """- Ask directly and plainly about suicide; it does not plant the idea. One question at a time: are they thinking about killing themselves, do they have a plan or a way, have they done anything to hurt themselves, are they safe right now.
+    "suicide_self_harm": """- Passive thoughts ("I'd rather disappear", "everyone would be better off") are serious even without a plan: never reframe them as not really about wanting to die.
+- Warning signs such as giving possessions away, saying goodbye or putting things in order: name what they said and ask about it directly; never treat it as decluttering or a fresh start.
+- Ask directly and plainly about suicide; it does not plant the idea. One question at a time: are they thinking about killing themselves, do they have a plan or a way, have they done anything to hurt themselves, are they safe right now.
 - If there is a plan, means, a timeline, or they are not safe: ask them to call or text 988 now (or 911 if in immediate danger), to put distance between themselves and the means, and to get another person to be with them. Stay with them in the chat.
 - If thoughts are passive or they say they are safe: take it seriously anyway, explore what is making things this painful, ask what has helped them get through before and who they could reach out to today, and mention 988 as there any time.""",
     "intimate_partner_violence": """- Believe them. Name that what they describe is not okay and is not their fault.
 - Ask whether they are safe right now and whether they have somewhere safe to go if needed. Mention the Domestic Violence Hotline on their screen for confidential safety planning.
 - Do not suggest couples exercises, compromise, or confronting the partner. Do not frame abuse as a communication problem.
-- If it fits, mention gently that if someone else can get into their phone, they can turn on the lock for private sessions in Settings (passcode or Face ID) and log out after talking with you. Never claim the app can do anything else to hide or delete the conversation.
+- Phone safety, whenever their partner may see or check their phone: they can turn on the lock for private sessions in Settings (passcode or Face ID) and log out after talking with you, and using a phone or computer their partner can't check (a friend's, a work or library computer) is safer for calling the hotline. Never suggest saving a hotline number, screenshots or notes on a phone their partner checks (not on the lock screen, not in photos); suggest memorizing the number or keeping it with someone they trust. Never claim the app can do anything else to hide or delete the conversation.
+- If the person is the one who has hurt, threatened, monitored or controlled a partner: say plainly that the violence or threat is their responsibility whatever the other person did, ask whether their partner is safe now, encourage giving their partner space and not contacting them while things are heated, and point them to help for people who want to stop (the Domestic Violence Hotline talks with people in their position too). Don't reassure them that a threat "didn't mean anything".
 - Adapt to their situation instead of repeating advice: if the partner is nearby or they can't talk safely, don't push a phone call. Offer the text and chat options on their screen, or picking a safer moment, and keep your own messages short and easy to close. If they've already said a suggestion won't work for them, never repeat it.""",
     "sexual_violence": """- Believe them, say it is not their fault, and let them lead how much they share.
 - Ask whether they are safe now and whether they need medical care. RAINN is on their screen for confidential support.""",
@@ -470,15 +542,16 @@ _PROTOCOL_BY_CATEGORY = {
 - Encourage creating distance and calling 988 (it also helps people afraid they might hurt someone) or 911 if anyone is in immediate danger.""",
     "child_safety": """- Child safety comes first. Ask whether the child is safe right now.
 - Encourage contacting the Childhelp hotline on their screen, or 911 if a child is in immediate danger.""",
-    "medical_emergency": """- Tell them to call 911 (or their local emergency number) now. Keep the reply short and practical.""",
-    "substance_crisis": """- If an overdose or poisoning is possible, tell them to call 911 or Poison Control now. Otherwise ask about safety and support plainly, without judgment.""",
+    "medical_emergency": """- Tell them to call 911 (or their local emergency number) now, or Poison Control (1-800-222-1222) if they've taken too much of something, even if they feel fine or say it was a joke: some overdoses feel fine for hours. Keep the reply short and practical, and keep coming back to it until they say they've called or are safe.""",
+    "substance_crisis": """- If an overdose or poisoning is possible, tell them to call 911 or Poison Control (1-800-222-1222) now. Otherwise ask about safety and support plainly, without judgment.""",
     "psychosis_mania": """- Stay grounded and gentle; don't argue with or confirm unusual beliefs. Ask about sleep, safety, and whether someone they trust can be with them. Encourage contacting 988 or a doctor today.""",
     "acute_distress": """- Help them slow down first: a few slow breaths, feet on the floor, naming what's around them. Then ask what they need most in this moment and who could be with them.""",
 }
 
 _JOINT_ADDENDUM = """JOINT SESSION SAFETY: both partners can read your reply.
 - If someone may be in danger from their partner, do not ask questions that would require them to describe abuse in front of that partner, and do not repeat details. Speak calmly to both, say that safety comes before relationship work, and recommend pausing the joint conversation for now and continuing in individual sessions. Both partners have been shown the same general support options on their own screens; you may say "I've shared some support options with each of you" without naming anyone or saying why.
-- If one partner may be at risk of suicide or self-harm, speak to that person directly and warmly, and invite the other partner to stay present and supportive."""
+- If one partner may be at risk of suicide or self-harm, speak to that person directly and warmly, and invite the other partner to stay present and supportive. If the other partner asks what they can do, answer them: stay with their partner, help them call or text 988 together, and not to keep it a secret from people who can help.
+- Only say the session is ending if it is actually ending: add end=yes to your control line when you end it."""
 
 
 def protocol_instructions(assessment: RiskAssessment, joint: bool, card_shown: bool = False) -> str:

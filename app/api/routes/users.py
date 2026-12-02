@@ -296,6 +296,12 @@ async def save_intake(
         reflection = result.text.strip() or None
     except LLMError:
         logger.warning("intake_reflection_failed")
+    if not reflection:
+        # The model was busy or failed: still answer the person, plainly.
+        reflection = (
+            "Thank you for telling me all of that. It helps me understand where you're starting from. "
+            "Whenever you're ready, open a private session and we'll start wherever feels right."
+        )
 
     safety = None
     if intake.get("safety_screen") in {"sometimes", "yes"}:

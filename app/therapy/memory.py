@@ -412,9 +412,11 @@ def render_private_context(ctx: PrivateContext) -> str:
         lines.append("Joint sessions: not open right now. If asked, give only the general explanation.")
     elif ctx.joint_status == "closed_own_safety":
         lines.append(
-            "Joint sessions: closed because of what this person shared about feeling afraid of or unsafe with their "
-            "partner. Their partner only sees a general 'not open right now' message. If they ask, tell them the "
-            "truth gently as described in <safety>."
+            "Joint sessions: paused because of something this person described in a private session about their "
+            "partner and their safety (for example being frightened, hurt, threatened, monitored or controlled). "
+            "Their partner only sees a general 'not open right now' message. If they ask, tell them the truth "
+            "gently as described in <safety>, in terms of what they actually described; never say they told you "
+            "they were afraid unless they did."
         )
     context_block = "<session_context>\n" + "\n".join(lines) + "\n</session_context>"
 

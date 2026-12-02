@@ -233,6 +233,7 @@ async def _compat_complete(
         out = await openai_compat.complete(
             system=system, messages=messages, max_tokens=max_tokens,
             timeout=timeout, max_retries=max_retries, schema=schema,
+            priority=purpose.startswith("safety"),
         )
     except Exception as exc:  # noqa: BLE001 - transport, HTTP and config errors
         logger.warning("llm_call_failed purpose=%s provider=openai_compatible error=%s", purpose, str(exc)[:120])
