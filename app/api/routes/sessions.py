@@ -390,6 +390,54 @@ async def get_session(
     return _attach_summaries(db, [session])[0]
 
 
+@router.delete("/{session_id}")
+async def delete_private_session(
+    session_id: str,
+    current_user_id: str = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Delete one of your own private conversations: its messages, recap and the
+    notes derived from it. Joint sessions belong to both partners and can't be
+    deleted by one of them. What was already folded into long-term memory is
+    erased separately (Settings).
+    """
+    from app.db.models import CheckIn, JointGuidanceContext, LLMCall
+
+    try:
+        sid = uuid.UUID(session_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Session not found")
+    session = db.get(SessionModel, sid)
+    user_uuid = uuid.UUID(current_user_id)
+    if session is None or user_uuid not in (session.participants or []):
+        raise HTTPException(status_code=404, detail="Session not found")
+    if session.type != "private" or session.created_by != user_uuid:
+        raise HTTPException(status_code=403, detail="Only your own private conversations can be deleted.")
+
+    db.query(LLMCall).filter(LLMCall.session_id == sid).delete(synchronize_session=False)
+    db.query(CheckIn).filter(CheckIn.created_from_session == sid).update(
+        {CheckIn.created_from_session: None}, synchronize_session=False
+    )
+    db.query(JointGuidanceContext).filter(JointGuidanceContext.source_session_id == sid).delete(
+        synchronize_session=False
+    )
+    # Messages, the recap and safety records go with the session (cascade).
+    db.query(SessionModel).filter(SessionModel.id == sid).delete(synchronize_session=False)
+    db.commit()
+
+    await manager.broadcast(session_id, {"type": "sessionStatus", "sessionId": session_id, "status": "deleted"})
+    try:
+        from app.therapy import runtime as therapy_runtime
+        rt = therapy_runtime._runtimes.pop(session_id, None)
+        if rt is not None:
+            rt.stop_floor()
+    except Exception:  # noqa: BLE001 - the data is gone either way
+        logger.warning("delete_session_runtime_cleanup_failed")
+    logger.info("private_session_deleted")
+    return {"deleted": True}
+
+
 @router.get("/{session_id}/summary")
 async def get_session_summary(
     session_id: str,

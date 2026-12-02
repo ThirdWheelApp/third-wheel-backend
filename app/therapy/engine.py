@@ -317,7 +317,7 @@ _FOLLOWTHROUGH_BY_CATEGORY = {
         "88788 or chat at thehotline.org in a private browser window, from a phone or computer their partner doesn't "
         "check (a friend's, at work, a library); they could tell one person they trust; they don't have to decide "
         "anything today. If they need to go or their partner is on the way, keep it to a line or two and remind "
-        "them they can log out of Thirdwheel. Never suggest saving numbers or notes on a phone their partner checks, "
+        "them they can delete this conversation with the trash button at the top of the chat and log out of Thirdwheel. Never suggest saving numbers or notes on a phone their partner checks, "
         "and never say this chat is private or hidden from a partner who checks their phone."
     ),
     "suicide_self_harm": (
