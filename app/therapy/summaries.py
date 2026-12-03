@@ -23,6 +23,7 @@ from app.db.models import (
     SafetyEvent,
     Group,
     JointGuidanceContext,
+    PrivateUserContext,
     RelationshipProfile,
     Session as SessionModel,
     SessionSummary,
@@ -143,9 +144,9 @@ async def summarize_session(db: DBSession, session: SessionModel) -> Dict[str, A
         return {"status": "failed"}
 
 
-# "Can you not remember the stuff about my sister?" The guide can't delete one
-# detail from older notes, but what was asked in this session stays out of the
-# new ones.
+# "Can you not remember the stuff about my sister?" What was asked stays out of
+# the new recap and profile, and comes out of everything already kept too
+# (forget_in_memory): earlier recaps, the guide's notes on them, the profile.
 _FORGET_REQUEST = re.compile(
     r"\b(?:can|could|would) you (?:please )?(?:not (?:remember|keep|store|save)|forget)\b[^.?!\n]*"
     r"|\bplease (?:don['’]?t|do not) (?:remember|keep|store|save|write down)\b[^.?!\n]*"
@@ -225,6 +226,48 @@ def _drop_forgotten(profile: Dict[str, Any], requests: List[str]) -> tuple:
     if out.get("summary"):
         out["summary"] = _scrub_sentences(out["summary"], sorted(terms))
     return out, sorted(terms)
+
+
+def _scrub_value(value: Any, terms) -> Any:
+    """Every sentence and list item that mentions the terms, at any depth."""
+    if isinstance(value, str):
+        return _scrub_sentences(value, sorted(terms))
+    if isinstance(value, list):
+        return [_scrub_value(v, terms) for v in value if not (isinstance(v, str) and _mentions(v, terms))]
+    if isinstance(value, dict):
+        return {k: _scrub_value(v, terms) for k, v in value.items()}
+    return value
+
+
+def forget_in_memory(db: DBSession, user_id: Any, requests: List[str]) -> List[str]:
+    """
+    "Can you not remember the stuff about the Seattle job?": what's already
+    kept goes too, not just what the next recap would have said. The profile,
+    earlier recaps (which the person sees in their history) and the guide's
+    notes on them all lose it; testing found an old note bringing it back.
+    Returns the terms used.
+    """
+    user_uuid = user_id if isinstance(user_id, uuid.UUID) else uuid.UUID(str(user_id))
+    terms = set(_forget_terms(requests))
+    profile_row = db.query(UserProfile).filter(UserProfile.user_id == user_uuid).first()
+    if profile_row is not None and profile_row.data:
+        updated, used = _drop_forgotten(dict(profile_row.data), requests)
+        if used:
+            profile_row.data = updated
+            terms |= set(used)
+    if not terms:
+        return []
+    for row in db.query(SessionSummary).filter(SessionSummary.user_id == user_uuid, SessionSummary.scope == "private"):
+        data, internal = _scrub_value(row.data or {}, terms), _scrub_value(row.internal or {}, terms)
+        if data != (row.data or {}):
+            row.data = data
+        if internal != (row.internal or {}):
+            row.internal = internal
+    for row in db.query(PrivateUserContext).filter(PrivateUserContext.user_id == user_uuid):
+        data = _scrub_value(row.data or {}, terms)
+        if data != (row.data or {}):
+            row.data = data
+    return sorted(terms)
 
 
 def _scrub_recap(recap: Dict[str, Any], terms: List[str]) -> Dict[str, Any]:
@@ -316,6 +359,7 @@ async def _summarize_private(db: DBSession, session: SessionModel, lines) -> Dic
     updated = _merge_profile(previous, payload.get("profile") or {})
     if forgotten:
         updated, terms = _drop_forgotten(updated, forgotten)
+        terms = sorted(set(terms) | set(forget_in_memory(db, user_uuid, forgotten)))
         if terms:
             recap = _scrub_recap(recap, terms)
             note = _scrub_sentences(note, terms)

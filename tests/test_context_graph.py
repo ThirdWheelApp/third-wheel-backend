@@ -745,3 +745,38 @@ def test_an_update_that_changes_the_subject_adds_instead_of_overwriting(monkeypa
         texts = {f.text: f.status for f in db.query(ContextFact).filter(ContextFact.owner_user_id == couple["priya"]).all()}
     assert texts["Priya's insomnia started in August when her hospital shifts changed."] == S.ACTIVE
     assert texts["Work has been slow for Priya, mostly small residential jobs."] == S.ACTIVE
+
+
+@db_required
+def test_a_forget_request_clears_older_recaps_notes_and_profile_too(monkeypatch, couple):
+    # Live testing: the graph forgot the Seattle job, but the first session's
+    # internal note still had it, and a later session brought it back up.
+    from app.context_graph import service
+    from app.db.database import SessionLocal
+    from app.db.models import Message, Session, SessionSummary, UserProfile
+
+    with SessionLocal() as db:
+        earlier = Session(id=uuid.uuid4(), group_id=couple["group"], type="private", status="completed",
+                          created_by=couple["priya"], participants=[couple["priya"]])
+        db.add(earlier)
+        db.commit()
+        earlier_id = earlier.id
+        db.add(SessionSummary(session_id=earlier_id, scope="private", group_id=couple["group"], user_id=couple["priya"],
+                              data={"title": "Sunday dinners", "summary": "We talked about dinners. You're applying for a job in Seattle.",
+                                    "takeaways": ["Dinners drain you", "The Seattle job feels like a way out"]},
+                              internal={"therapist_note": "She hasn't told Dev about the Seattle application. Dinners are the main stressor."}))
+        db.add(UserProfile(user_id=couple["priya"], data={"summary": "Pharmacist. Quietly applying in Seattle.",
+                                                          "goals": ["Decide about the Seattle job", "Talk to Dev"]}))
+        db.add(Message(id=uuid.uuid4(), session_id=couple["session"], sender_id=str(couple["priya"]), sender_name="Priya",
+                       sequence_number=8, content="can you not remember the stuff about the seattle job? i withdrew it"))
+        db.commit()
+    _scripted(monkeypatch, [])
+    with SessionLocal() as db:
+        asyncio.run(service.extract_session(db, db.get(Session, couple["session"]), final=True))
+        summary = db.query(SessionSummary).filter(SessionSummary.session_id == earlier_id).one()
+        profile = db.query(UserProfile).filter(UserProfile.user_id == couple["priya"]).one()
+        kept = str(summary.data) + str(summary.internal) + str(profile.data)
+    assert "seattle" not in kept.lower()
+    assert "We talked about dinners." in summary.data["summary"] and "Dinners drain you" in summary.data["takeaways"]
+    assert "Dinners are the main stressor." in summary.internal["therapist_note"]
+    assert profile.data["goals"] == ["Talk to Dev"]

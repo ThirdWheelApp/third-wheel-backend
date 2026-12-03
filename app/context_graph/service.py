@@ -140,9 +140,14 @@ async def extract_session(db: DBSession, session: SessionModel, *, final: bool =
             if stats is None:
                 break
             results.append(stats)
-        if terms:
-            # "Don't remember the stuff about my sister": what was learned before the request goes too.
-            store.forget_matching(db, owner_id, terms)
+        if requests:
+            # "Don't remember the stuff about my sister": what was learned before the request goes
+            # too, from the graph and from the older memory (recaps, notes, profile) right away.
+            from app.therapy.summaries import forget_in_memory
+
+            terms = sorted(set(terms) | set(forget_in_memory(db, owner_id, requests)))
+            if terms:
+                store.forget_matching(db, owner_id, terms)
             db.commit()
         return results
 
