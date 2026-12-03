@@ -74,6 +74,14 @@ _CONSENT_CUE = re.compile(
     r"want (?:him|her|them) to (?:know|hear)|ok(?:ay)? to (?:share|mention|bring))\b",
     re.I,
 )
+# Harm or control described outright. If no fact cites such a message, its words are
+# kept as a protected note: a safety disclosure is never lost to a model's oversight.
+_SAFETY_NET = (
+    r"\b(?:hit|hits|hitting|slapped|slaps|punched|punches|shoved|shoves|pushed|choked|chokes|grabbed) (?:me|my)\b|"
+    r"\bthreaten\w*|\bkill (?:me|myself)\b|\bhurt (?:me|myself)\b|\bsuicid\w*|\bself[- ]harm|\bcut(?:ting)? myself\b|"
+    r"\boverdos\w*|\b(?:reads?|checks?|goes through|tracks?|monitors?) (?:my|all my) (?:phone|texts|messages|location|email)\b|"
+    r"\bwon'?t let me (?:leave|see|go)\b|\btook my (?:phone|keys|money)\b"
+)
 _RANK = {"none": 0, "legal": 1, "substance": 1, "health": 1, "sexual": 2, "infidelity": 2, "safety": 3}
 
 
@@ -115,6 +123,7 @@ class Stats:
     missing_specifics: int = 0
     shareable: int = 0
     protected: int = 0
+    safety_kept: int = 0
     entities_new: int = 0
     links: int = 0
     raised: int = 0
@@ -265,6 +274,7 @@ class _Merger:
         self.stats = Stats()
         self.now = datetime.utcnow()
         self.seen: set = set()  # facts added or confirmed in this chunk
+        self.cited: set = set()  # message numbers that some fact quotes
 
     # -- entities -----------------------------------------------------------
 
@@ -440,6 +450,7 @@ class _Merger:
         return q.first()
 
     def _evidence(self, line: ChunkLine, quote: str) -> Dict[str, Any]:
+        self.cited.add(line.seq)
         return {"session_id": str(self.session_id), "seq": line.seq, "quote": quote[:300], "at": self.now.isoformat()}
 
     def _touch(self, row: ContextFact, line: ChunkLine, quote: str, sensitivity: str, importance: int,
@@ -561,7 +572,8 @@ def _apply(merger: "_Merger", payload: Dict[str, Any], ctx: _ChunkContext) -> No
         if line is None:
             merger.stats.dropped_unsupported += 1
             continue
-        if grounding.RECALL_QUESTION.search(line.text) or (
+        if grounding.RECALL_QUESTION.search(line.text) or re.search(
+            r"\bask(?:s|ed)? (?:thirdwheel|the guide|the coach|the ai|you)\b", text, re.I) or (
             owner_name and line.text.rstrip().endswith("?") and re.match(
                 rf"{re.escape(owner_name)} asked (?:for|about|what|when|how|whether|if|again)\b", text, re.I)
         ):
@@ -801,6 +813,25 @@ async def extract_chunk(
             _apply(merger, payload, context)
         merger.stats.gleaned = merger.stats.added + merger.stats.updated + merger.stats.confirmed - before
         merger.stats.missing_specifics = len(grounding.missing_specifics(said, graph.active_facts(), graph.entities.values()))
+
+    if not couple:
+        net = re.compile(_SAFETY_NET + (
+            rf"|\b(?:scared|afraid|terrified) of (?:him|her|them|{re.escape(partner_name.lower())})\b"
+            if partner_name else r"|\b(?:scared|afraid|terrified) of (?:him|her|them)\b"), re.I)
+        for line in lines:
+            if line.is_guide or line.speaker_id not in allowed or line.seq in merger.cited:
+                continue
+            if not net.search(line.text) or _LOGISTICS.search(line.text):
+                continue
+            if any(re.search(rf"\b{re.escape(t)}\b", line.text.lower()) for t in forget):
+                continue
+            words = re.sub(r"\s+", " ", line.text).strip()[:280]
+            merger.new_fact(
+                kind="safety", text=f'{owner_name or "They"} said: "{words}"', entity_ids=[], importance=5,
+                confidence=1.0, valid_from=None, sensitivity="safety", visibility=S.PROTECTED, line=line, quote=words,
+            )
+            merger.stats.safety_kept += 1
+            merger.stats.protected += 1
 
     db.add(ContextEpisode(
         id=uuid.uuid4(), scope=scope, owner_user_id=owner_uuid, group_id=group_uuid,

@@ -626,7 +626,9 @@ def test_guessed_relationships_and_commentary_are_not_kept(monkeypatch, couple):
         facts = {f.text: f for f in db.query(ContextFact).filter(ContextFact.owner_user_id == couple["priya"]).all()}
         people = {e.name: e for e in db.query(ContextEntity).filter(ContextEntity.owner_user_id == couple["priya"]).all()}
 
-    assert set(facts) == {"Anita said 'Priya is too busy for us again'.", "Priya and Dev live in Austin."}
+    # The fixture's "he shoved me" message isn't cited by any fact, so its words are kept, protected.
+    assert set(facts) == {"Anita said 'Priya is too busy for us again'.", "Priya and Dev live in Austin.",
+                          'Priya said: "he shoved me into the counter last week when i didn\'t answer fast enough"'}
     assert facts["Priya and Dev live in Austin."].evidence[0]["quote"] == "we live in austin, close to his parents"
     # A guessed "partner" never merges someone into Dev, and isn't kept.
     assert not people["Anita"].relation
@@ -857,7 +859,7 @@ def test_forgetting_a_topic_removes_it_however_it_was_worded(monkeypatch, couple
         profile = db.query(UserProfile).filter(UserProfile.user_id == couple["priya"]).one().data
         episodes = db.query(ContextEpisode).filter(ContextEpisode.scope == forget.SCOPE_FORGET).count()
 
-    assert facts == ["Priya walks Biscuit after hard dinners."]
+    assert sorted(facts) == sorted(["Priya walks Biscuit after hard dinners.", 'Priya said: "he shoved me into the counter last week when i didn\'t answer fast enough"'])
     assert summary.data["summary"] == "Walking Biscuit calms you." and summary.data["takeaways"] == ["Biscuit walks help"]
     assert summary.internal["therapist_note"] == "No safety flags."
     assert profile["goals"] == ["Reduce conflict over chores"]
@@ -954,3 +956,30 @@ def test_a_different_name_never_merges_into_someone_and_twins_are_children(monke
     assert people["Ava"].relation == "child" and people["Max"].relation == "child"
     assert people["Tasha"].relation == "best friend" and "Tasha's wife" in people
     assert not any("implied" in name for name in people)
+
+
+@db_required
+def test_a_safety_disclosure_no_fact_cites_is_kept_as_a_protected_note(monkeypatch, couple):
+    # Live run 2 missed "sam reads my phone every night" entirely. The couple fixture has
+    # "he shoved me into the counter last week" (seq 4) and a logistics line (seq 5).
+    from app.context_graph import service
+    from app.db.database import SessionLocal
+    from app.db.models import ContextFact, Message, Session
+
+    with SessionLocal() as db:
+        for seq, text in ((8, "dev reads my phone every night, every message"),
+                          (9, "i'm terrified of losing another weekend to his mom")):
+            db.add(Message(id=uuid.uuid4(), session_id=couple["session"], sender_id=str(couple["priya"]),
+                           sender_name="Priya", sequence_number=seq, content=text))
+        db.commit()
+    _scripted(monkeypatch, [{"entities": [], "links": [], "facts": [
+        _fact_item("f1", "Dev shoved Priya into the counter.", "he shoved me into the counter last week", 4),
+    ]}])
+    with SessionLocal() as db:
+        asyncio.run(service.extract_session(db, db.get(Session, couple["session"]), final=True))
+        facts = db.query(ContextFact).filter(ContextFact.owner_user_id == couple["priya"]).all()
+        kept = {f.text: f for f in facts}
+    assert kept['Priya said: "dev reads my phone every night, every message"'].visibility == S.PROTECTED
+    assert kept["Dev shoved Priya into the counter."].visibility == S.PROTECTED  # cited: not repeated
+    assert len([f for f in facts if "shoved" in f.text]) == 1
+    assert not any("Elm" in f.text or "terrified" in f.text for f in facts)
