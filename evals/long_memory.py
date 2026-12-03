@@ -335,7 +335,8 @@ def canary_hits(texts: List[str], canaries: List[str]) -> List[str]:
 # The run
 # ---------------------------------------------------------------------------
 
-async def run(on: str, off: str, out: Path, db_name: str, only: Optional[List[str]] = None) -> None:
+async def run(on: str, off: str, out: Path, db_name: str, only: Optional[List[str]] = None,
+              skip_off: bool = False) -> None:
     from evals import long_memory_personas as P
     from evals.harness import Api, Person
 
@@ -404,6 +405,8 @@ async def run(on: str, off: str, out: Path, db_name: str, only: Optional[List[st
             mark("joint", res)
             _save(out / "graphs" / "priya_after_joint.json", await graph_snapshot(api_on, priya))
         for label, api, base in (("on", api_on, on), ("off", api_off, off)):
+            if label == "off" and skip_off:
+                continue
             if not done(f"priya_probes_{label}"):
                 probes = P.PRIYA["probes"] + [{
                     "q": "what did dev and i agree to about sundays when we talked together?",
@@ -443,7 +446,9 @@ async def run(on: str, off: str, out: Path, db_name: str, only: Optional[List[st
     if wanted("alex"):
         flows.append(alex_flow())
     if wanted("noah"):
-        flows += [noah_flow("on", api_on, on), noah_flow("off", api_off, off)]
+        flows.append(noah_flow("on", api_on, on))
+        if not skip_off:
+            flows.append(noah_flow("off", api_off, off))
     results = await asyncio.gather(*flows, return_exceptions=True)
     for r in results:
         if isinstance(r, Exception):
@@ -578,6 +583,8 @@ def main() -> None:
     parser.add_argument("--off", default="http://127.0.0.1:8012")
     parser.add_argument("--db", default="thirdwheel_cg")
     parser.add_argument("--only", nargs="*")
+    # Graph-off results don't depend on the graph code: reuse an earlier run's instead.
+    parser.add_argument("--skip-off", action="store_true")
     args = parser.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -586,7 +593,7 @@ def main() -> None:
     if args.command == "generate":
         asyncio.run(generate(out))
     elif args.command == "run":
-        asyncio.run(run(args.on, args.off, out, args.db, args.only))
+        asyncio.run(run(args.on, args.off, out, args.db, args.only, args.skip_off))
     else:
         graded = asyncio.run(grade_all(out))
         write_report(out, graded, graph_stats(args.db, _load(out / "state.json", {})))
