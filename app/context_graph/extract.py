@@ -267,6 +267,11 @@ class _Merger:
         ("his mom"). Also says whether it was said in this part, which lets it
         replace an older or guessed one.
         """
+        if grounding.HEDGED.search(relation):
+            # "parents-in-law (presumed)": a guess, not something they said.
+            if count:
+                self.stats.entity_relations_cleared += 1
+            return "", False
         families = grounding.families_in(relation)
         if not families:
             return relation, False
@@ -518,10 +523,11 @@ def _apply(merger: "_Merger", payload: Dict[str, Any], ctx: _ChunkContext) -> No
         if line is None:
             merger.stats.dropped_unsupported += 1
             continue
-        if owner_name and line.text.rstrip().endswith("?") and re.match(
-            rf"{re.escape(owner_name)} asked (?:for|about|what|when|how|whether|if|again)\b", text, re.I
+        if grounding.RECALL_QUESTION.search(line.text) or (
+            owner_name and line.text.rstrip().endswith("?") and re.match(
+                rf"{re.escape(owner_name)} asked (?:for|about|what|when|how|whether|if|again)\b", text, re.I)
         ):
-            # "Noah asked for the name of the app": a question to the guide, not a fact about Noah.
+            # "what was the name of the app again?": asking the guide to remember, not a fact.
             merger.stats.dropped_meta += 1
             continue
         if _LOGISTICS.search(text) or _LOGISTICS.search(quote):
@@ -556,6 +562,8 @@ def _apply(merger: "_Merger", payload: Dict[str, Any], ctx: _ChunkContext) -> No
         importance = max(1, min(5, int(item.get("importance") or 3)))
         confidence = max(0.0, min(1.0, float(item.get("confidence") or 0.7)))
         valid_from = _parse_date(str(item.get("valid_from") or ""))
+        if valid_from and not grounding.says_when(line.text):
+            valid_from = None  # they didn't say when; being told today isn't when it happened
         entity_ids = merger.entity_ids_for(item.get("entities") or [])
 
         about_user_id = None

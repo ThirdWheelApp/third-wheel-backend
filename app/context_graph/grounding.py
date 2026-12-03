@@ -31,6 +31,7 @@ _FAMILY = {
     "sibling": "sister brother sibling siblings",
     "mother-in-law": "mother-in-law",
     "father-in-law": "father-in-law",
+    "parent-in-law": "parents-in-law in-laws inlaws",
     "sibling-in-law": "sister-in-law brother-in-law",
     "child-in-law": "son-in-law daughter-in-law",
     "stepparent": "stepmother stepfather stepmom stepdad",
@@ -49,13 +50,21 @@ _FAMILY = {
     "neighbor": "neighbor neighbour",
 }
 FAMILY_OF = {word: family for family, words in _FAMILY.items() for word in words.split()}
+# Words that show a relationship without naming one in a fact ("dev and i have been married two years").
+_EVIDENCE = {"married": "spouse", "engaged": "spouse", "dating": "spouse", "husband's": "spouse", "wife's": "spouse"}
+# A relation the model hedged is a guess.
+HEDGED = re.compile(r"\b(?:presum\w*|probabl\w*|likely|maybe|possibl\w*|perhaps|unclear|unknown|assumed|guess\w*)\b|\?", re.I)
 
 # Someone's partner's mother is the person's mother-in-law, and so on.
 _VIA_PARTNER = {"mother": "mother-in-law", "father": "father-in-law", "sibling": "sibling-in-law"}
+_IN_LAWS = {"mother-in-law", "father-in-law"}
 
 _WORDS = sorted(FAMILY_OF, key=len, reverse=True)
 _REL = "|".join(re.escape(w) for w in _WORDS)
-_FIND_REL = re.compile(rf"(?<![\w-])(?:best )?({_REL})(?![\w-])", re.I)
+_FIND_REL = re.compile(
+    rf"(?<![\w-])(?:best )?({'|'.join(re.escape(w) for w in sorted(set(FAMILY_OF) | set(_EVIDENCE), key=len, reverse=True))})(?![\w-])",
+    re.I,
+)
 
 _NAME = r"[A-Z][a-z]+(?:-[A-Z][a-z]+)?"
 _POSS = r"(?:[A-Z][\w-]*['’]s|[Hh]is|[Hh]er|[Tt]heir)"
@@ -77,12 +86,18 @@ _NOT_NAMES = {
 
 
 def families_in(text: str) -> Set[str]:
-    return {FAMILY_OF[m.group(1).lower()] for m in _FIND_REL.finditer(text or "")}
+    out = set()
+    for m in _FIND_REL.finditer(text or ""):
+        word = m.group(1).lower()
+        out.add(FAMILY_OF.get(word) or _EVIDENCE[word])
+    return out
 
 
 def supports(found: Set[str], family: str) -> bool:
     """Whether these relationship words back up `family` ("his mom" backs up "mother-in-law")."""
-    return family in found or any(via == family and base in found for base, via in _VIA_PARTNER.items())
+    if family in found or (family in _IN_LAWS and "parent-in-law" in found):
+        return True
+    return any(via == family and base in found for base, via in _VIA_PARTNER.items())
 
 
 def _names_match(name: str, candidates: Iterable[str]) -> bool:
@@ -362,3 +377,32 @@ def stated_relations(said: Iterable[str]) -> List[Tuple[str, str]]:
                 if name:
                     out.append((name.lower().strip("'’"), rel))
     return out
+
+
+# ---------------------------------------------------------------------------
+# Dates nobody gave, and questions that only ask the guide to recall
+# ---------------------------------------------------------------------------
+
+_WHEN = re.compile(
+    rf"\b(?:today|tonight|tomorrow|yesterday|ago|since|just now|right now|earlier|recently)\b|"
+    rf"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\b|"
+    rf"\b(?:this|last|next|every|that)\s+(?:morning|afternoon|evening|night|week|weekend|month|year|summer|winter|spring|fall)\b|"
+    rf"\b(?!may\b){_MONTH}\b|\bmay\s+\d|\b(?:19|20)\d\d\b|\b(?:christmas|thanksgiving|easter|diwali|eid|hanukkah|new year'?s?|birthday|anniversary)\b|"
+    rf"\b(?:in|for)\s+(?:a|an|one|two|three|four|five|six|\d+)\s+(?:days?|weeks?|months?|years?)\b",
+    re.I,
+)
+
+
+def says_when(text: str) -> bool:
+    """Whether a message gives any time at all ("last sunday", "on march 14", "two weeks ago")."""
+    return bool(_WHEN.search(text or ""))
+
+
+# "wait what was the name of the app again", "did i tell you my brother's name?": the
+# person asking the guide to remember, which is never itself something to remember.
+RECALL_QUESTION = re.compile(
+    r"\b(?:what(?:'s|’s| is| was| were)\b[^.?!]{0,40}\bagain\b|remind me\b|did i (?:ever )?(?:tell|mention)\b|"
+    r"do you (?:still )?remember\b|what was the name\b|how much (?:was|did i)\b|"
+    r"when(?:'s|’s| is| was| did)\b[^.?!]{0,40}\bagain\b)",
+    re.I,
+)

@@ -185,6 +185,20 @@ def test_amounts_must_have_been_said_and_stated_relationships_are_read_directly(
         ("gus", "sponsor"), ("ava", "twin"), ("max", "twin"), ("tasha", "best friend"), ("doesn't", "wife")]
 
 
+def test_dates_need_a_time_in_their_words_and_recall_questions_are_not_facts():
+    from app.context_graph import grounding
+
+    assert grounding.says_when("lena's birthday is march 14")
+    assert grounding.says_when("two weeks ago sam shoved me")
+    assert grounding.says_when("i'm going to talk to dev on thursday")
+    assert not grounding.says_when("my wife lena doesn't know about any of it")
+    assert not grounding.says_when("may i ask something? i sat down and this is hard")
+    for asked in ("wait what was the name of the app again, i'm writing everything down",
+                  "did i tell you my brother's name?", "how much did i lose on tuesday?"):
+        assert grounding.RECALL_QUESTION.search(asked)
+    assert not grounding.RECALL_QUESTION.search("do you think dev will leave me?")
+
+
 def test_commentary_and_quote_debris_are_cleaned():
     from app.context_graph import grounding
 

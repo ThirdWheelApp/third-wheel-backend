@@ -131,7 +131,7 @@ _SHARED_RULES = """Updating what's already known (EXISTING facts are listed with
 - op "add": something new.
 - op "confirm": it was said again and is already known (target_id = that fact). Don't add it twice.
 - op "update": same fact, more detail or a corrected detail (target_id), with the full new text.
-- op "supersede": something changed and the old fact is no longer true (target_id = the old fact; text = how things are now). Examples: they moved, a goal was reached, a plan or a job changed, they're no longer together.
+- op "supersede": something changed and the old fact is no longer true (target_id = the old fact; text = how things are now, keeping whatever is still true: "Priya, a hospital pharmacist, now works day shifts"). Examples: they moved, a goal was reached, a plan or a job changed, they're no longer together.
 - op "retract": they said a known fact is wrong ("I never said that", "that's not right") (target_id).
 
 Every fact:
@@ -140,7 +140,7 @@ Every fact:
 - entities: refs or ids of the people, pets, places and topics it involves.
 - people: say how someone is related to the person only if the person said it (here, or in EXISTING ENTITIES). If a name comes up before they've said who it is, use the name alone ("Ava asked Noah to read her a bedtime story") and update the fact once they say. Never write what isn't known yet ("not yet clarified", "unclear who").
 - evidence_quote: copy, word for word, the part of the person's own message that supports it (5 to 30 words), and its message number in evidence_seq. Never quote Thirdwheel. No quote, no fact.
-- valid_from: when it happened or became true, as YYYY-MM-DD (resolve "last Sunday" or "in October" against today's date), or "" if not known.
+- valid_from: the date they gave for it, as YYYY-MM-DD (resolve "last Sunday", "in October" or "on Saturday" against today's date), or "" if they didn't say when. Being told today is not a date.
 - importance 1-5: 5 = central (the partner, why they're here, a core goal, safety), 3 = useful context, 1 = passing detail. confidence 0-1: how clearly they said it.
 - sensitivity: "safety" for violence, threats, being hurt, frightened, controlled or monitored by someone, self-harm or suicidal thoughts, or anyone being in danger; otherwise "health", "sexual", "infidelity", "substance", "legal" as they apply, or "none".
 
