@@ -371,7 +371,8 @@ def render_private(sel: Selection, name: str, partner: str = "") -> str:
         "<context_graph>",
         f"What you've learned about {name} (from earlier conversations and this one), chosen for what they're "
         "talking about now. Use it naturally, never recite it, and never claim to remember anything that isn't "
-        f"here or in the conversation; if you're unsure, ask. Unmarked items are private to {name}: {partner_name} "
+        "here or in the conversation; if you're unsure, ask. Never mention these notes or reason about them out "
+        f"loud; if something here seems off, leave it out. Unmarked items are private to {name}: {partner_name} "
         "doesn't know you know them. [shared] means it was said in a joint session, so both heard it.",
     ]
     if sel.people:

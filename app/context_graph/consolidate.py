@@ -32,7 +32,7 @@ from app.config.settings import settings
 from app.context_graph import schema as S
 from app.context_graph import store
 from app.context_graph.retrieve import BM25, tokens
-from app.db.models import ContextEpisode, ContextFact
+from app.db.models import ContextEpisode, ContextFact, User
 from app.llm import LLMError, complete_json
 
 logger = logging.getLogger(__name__)
@@ -42,8 +42,8 @@ MAX_FACTS = 70
 RELATED_PER_FACT = 4
 
 SYSTEM = """You tidy the memory a relationship coach keeps about one person. You get numbered facts; those marked NEW were learned or confirmed in the latest conversation. Find:
-1. replaced: an older fact that is no longer true because a NEW fact says how things are now (they moved, switched shifts, a correction like "she's a nurse, not a lawyer"). Give {"old": n, "new": m}. Only when the new fact really replaces the old one, not when both can be true.
-2. same: facts that say the same thing in different words. Give the numbers, with the most complete one first.
+1. replaced: an older fact that is no longer true because a NEW fact says how things are now (they moved, switched shifts, a correction like "she's a nurse, not a lawyer"). Give {"old": n, "new": m}. Only when the new fact says the old one stopped being true. Two pieces of advice, two feelings or two things that happened are both true: leave them.
+2. same: facts that say the same thing in different words. Give the numbers, with the most complete one first. Facts about the same person or topic that say different things are not the same.
 Leave everything else alone. If nothing applies, return empty lists. JSON only."""
 
 SCHEMA = {
@@ -83,6 +83,19 @@ def _related(session_facts: List[ContextFact], older: List[ContextFact], core: S
     return list(picked.values())
 
 
+def _same_thing(a: str, b: str, ignore: Set[str]) -> bool:
+    """
+    Whether two facts can be one: half the shorter one's words are in the
+    other (the couple's names aside). In testing "Biscuit curled up on her
+    journal" was merged into "Biscuit was happy to see her", and a merge
+    deletes.
+    """
+    ta, tb = set(tokens(a)) - ignore, set(tokens(b)) - ignore
+    if not ta or not tb:
+        return False
+    return len(ta & tb) / min(len(ta), len(tb)) >= 0.5
+
+
 def _absorb(keep: ContextFact, other: ContextFact) -> None:
     keep.mention_count = (keep.mention_count or 1) + (other.mention_count or 1)
     keep.evidence = (list(keep.evidence or []) + list(other.evidence or []))[-6:]
@@ -110,6 +123,9 @@ async def consolidate_session(db: DBSession, owner_id: Any, session_id: Any) -> 
         return {"replaced": 0, "merged": 0}
     graph = store.load_scope(db, S.SCOPE_USER, owner_id=owner)
     core = {e.id for e in graph.entities.values() if e.role in ("self", "partner")}
+    user = db.get(User, owner)
+    names = set(tokens(" ".join([e.name for e in graph.entities.values() if e.role in ("self", "partner")]
+                                + [getattr(user, "name", None) or ""])))
     older = [f for f in active if f not in session_facts]
     shown = (session_facts + _related(session_facts, older, core))[:MAX_FACTS]
     if len(shown) < 2:
@@ -139,7 +155,7 @@ async def consolidate_session(db: DBSession, owner_id: Any, session_id: Any) -> 
         return shown[n - 1] if isinstance(n, int) and 1 <= n <= len(shown) else None
 
     retired: Set[str] = set()
-    replaced = merged = 0
+    replaced = merged = kept_apart = 0
     for pair in payload.get("replaced") or []:
         old, new = fact(pair.get("old")), fact(pair.get("new"))
         if old is None or new is None or old is new or str(old.id) in retired or str(new.id) in retired:
@@ -164,6 +180,9 @@ async def consolidate_session(db: DBSession, owner_id: Any, session_id: Any) -> 
                 continue  # never change who may see something by merging
             if other.share_label or other.consent:
                 continue
+            if not _same_thing(keep.text, other.text, names):
+                kept_apart += 1
+                continue  # different things about the same person or topic
             _absorb(keep, other)
             for link_owner in db.query(ContextFact).filter(ContextFact.superseded_by == other.id).all():
                 link_owner.superseded_by = keep.id
@@ -172,7 +191,8 @@ async def consolidate_session(db: DBSession, owner_id: Any, session_id: Any) -> 
             merged += 1
     db.add(ContextEpisode(
         id=uuid.uuid4(), scope=SCOPE_CONSOLIDATE, owner_user_id=owner, session_id=store._uuid(session_id),
-        from_seq=0, to_seq=0, status="ok", stats={"replaced": replaced, "merged": merged, "shown": len(shown)},
+        from_seq=0, to_seq=0, status="ok",
+        stats={"replaced": replaced, "merged": merged, "kept_apart": kept_apart, "shown": len(shown)},
     ))
     db.commit()
     if replaced or merged:

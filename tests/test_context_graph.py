@@ -220,6 +220,39 @@ def test_dates_settle_on_the_right_year_and_week():
     assert settle_date(None, "anything", today) is None
 
 
+def test_a_day_said_relative_to_today_is_counted_from_today():
+    from app.context_graph.grounding import settle_date
+
+    today = datetime(2026, 12, 3, 12)  # a Thursday
+    # Live run 3: the model filed both of these under the year before.
+    assert settle_date(datetime(2025, 12, 1), "on tuesday i slipped and lost $300 in one night", today) == datetime(2026, 12, 1)
+    assert settle_date(datetime(2025, 11, 24), "leo asked if i wanted to grab beers last weekend", today) == datetime(2026, 11, 28)
+    # A loose one ("last weekend") keeps the model's day when it's close.
+    assert settle_date(datetime(2026, 11, 29), "leo asked if i wanted to grab beers last weekend", today) == datetime(2026, 11, 29)
+    assert settle_date(datetime(2026, 12, 3), "going to call gus first thing tomorrow", today) == datetime(2026, 12, 4)
+    assert settle_date(datetime(2026, 12, 2), "so i think i want to tell lena on saturday after the kids' game", today) == datetime(2026, 12, 5)
+    assert settle_date(datetime(2026, 11, 1), "she called me two days ago", today) == datetime(2026, 12, 1)
+    # Recurring, or a coarser time: the model's reading stands.
+    assert settle_date(datetime(2026, 11, 8), "we go every sunday", today) == datetime(2026, 11, 8)
+    assert settle_date(datetime(2026, 8, 1), "it started in august when my hours got cut", today) == datetime(2026, 8, 1)
+
+
+def test_a_quote_about_something_else_backs_no_fact_and_different_facts_never_merge():
+    from app.context_graph.consolidate import _same_thing
+    from app.context_graph.extract import _quote_backs
+
+    names = {"priya", "dev"}
+    # Live run 3: the habit was filed as saying again that Biscuit was happy to see her.
+    assert not _quote_backs("Biscuit, Priya's dog, was happy to see her when she returned.",
+                            "just got back from a walk with biscuit, my corgi, is the only thing that calms me down "
+                            "after those dinners", names)
+    assert _quote_backs("Dev's new role as staff engineer involves heavy responsibilities and many late nights.",
+                        "i just got promoted to staff engineer... but i'm exhausted", names)
+    assert _same_thing("Priya switched to day shifts as a hospital pharmacist.", "Priya works day shifts now.", names)
+    assert not _same_thing("Biscuit, Priya's dog, was happy to see her when she returned.",
+                           "Biscuit curled up on Priya's journal.", names)
+
+
 def test_commentary_and_quote_debris_are_cleaned():
     from app.context_graph import grounding
 
@@ -670,6 +703,82 @@ def test_specifics_the_first_pass_missed_get_a_second_look(monkeypatch, couple):
     assert "Dev gambles on an app called LuckyReel and owes $12,400 across two cards." in facts
     assert facts["Priya and Dev live in Austin."].mention_count == 1
     assert (stats[0].gleaned, stats[0].missing_specifics) == (2, 0)
+
+
+@db_required
+def test_a_misfiled_confirm_becomes_its_own_fact_and_a_stated_habit_gets_a_second_look(monkeypatch, couple):
+    from app.context_graph import service
+    from app.db.database import SessionLocal
+    from app.db.models import ContextFact, Message, Session
+
+    biscuit = uuid.uuid4()
+    with SessionLocal() as db:
+        db.add(ContextFact(id=biscuit, scope=S.SCOPE_USER, owner_user_id=couple["priya"], kind="background",
+                           text="Biscuit, Priya's dog, was happy to see her when she returned.", entity_ids=[],
+                           visibility=S.PRIVATE, sensitivity="none", status=S.ACTIVE, source_session_ids=["earlier"],
+                           evidence=[], mention_count=1))
+        for seq, text in ((8, "ugh just got back from a walk with biscuit, my corgi, is the only thing that calms me "
+                               "down after those dinners"),
+                          (9, "journaling before bed is the one thing that helps me sleep")):
+            db.add(Message(id=uuid.uuid4(), session_id=couple["session"], sender_id=str(couple["priya"]),
+                           sender_name="Priya", sequence_number=seq, content=text))
+        db.commit()
+    handle = "f:" + str(biscuit).replace("-", "")[:8]
+    walk = "ugh just got back from a walk with biscuit, my corgi, is the only thing that calms me down after those dinners"
+    first = {"entities": [], "links": [], "facts": [
+        _fact_item("f1", "Priya and Dev live in Austin.", "we live in austin", 6, kind="background"),
+        # Live run 3: the habit filed as saying again that Biscuit was happy to see her.
+        _fact_item("f2", "Walking Biscuit is the only thing that calms Priya down after those dinners.", walk, 8,
+                   op="confirm", target=handle),
+        # The same misfiling with nothing new in it: dropped, not attached.
+        _fact_item("f3", "Biscuit, Priya's dog, was happy to see her when she returned.", walk, 8, op="confirm",
+                   target=handle),
+    ]}
+    second = {"entities": [], "links": [], "facts": [
+        _fact_item("f1", "Journaling before bed is the one thing that helps Priya sleep.",
+                   "journaling before bed is the one thing that helps me sleep", 9, kind="pattern"),
+    ]}
+    calls = _scripted(monkeypatch, [first, second])
+    with SessionLocal() as db:
+        stats = asyncio.run(service.extract_session(db, db.get(Session, couple["session"]), final=True))
+        facts = {f.text: f for f in db.query(ContextFact).filter(ContextFact.owner_user_id == couple["priya"]).all()}
+
+    assert "Walking Biscuit is the only thing that calms Priya down after those dinners." in facts
+    old = facts["Biscuit, Priya's dog, was happy to see her when she returned."]
+    assert old.evidence == [] and old.mention_count == 1
+    asked = calls[1]["messages"][0]["content"].split("STILL MISSING")[1]
+    assert '"journaling before bed is the one thing that helps me sleep" (message 9)' in asked
+    assert "(message 8)" not in asked  # already in a fact
+    assert "Journaling before bed is the one thing that helps Priya sleep." in facts
+    assert (stats[0].confirm_misfiled, stats[0].preferences_missing) == (2, 0)
+
+
+@db_required
+def test_a_tidy_up_never_merges_facts_that_say_different_things(monkeypatch, couple):
+    import re as _re
+
+    from app.context_graph.consolidate import consolidate_session
+    from app.db.database import SessionLocal
+    from app.db.models import ContextFact
+
+    texts = ["Biscuit, Priya's dog, was happy to see her when she returned.", "Biscuit curled up on Priya's journal."]
+    ids = []
+    with SessionLocal() as db:
+        for text in texts:
+            ids.append(uuid.uuid4())
+            db.add(ContextFact(id=ids[-1], scope=S.SCOPE_USER, owner_user_id=couple["priya"], kind="event", text=text,
+                               entity_ids=[], visibility=S.PRIVATE, sensitivity="none", status=S.ACTIVE,
+                               source_session_ids=[str(couple["session"])], evidence=[], mention_count=1))
+        db.commit()
+
+    def tidy(listing):
+        return {"replaced": [], "same": [[int(n) for n in _re.findall(r"^(\d+)\.", listing, _re.M)]]}
+
+    _scripted(monkeypatch, [], tidy=tidy)
+    with SessionLocal() as db:
+        result = asyncio.run(consolidate_session(db, couple["priya"], couple["session"]))
+        assert all(db.get(ContextFact, fid) is not None for fid in ids)
+    assert result == {"replaced": 0, "merged": 0}
 
 
 @db_required

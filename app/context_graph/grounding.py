@@ -300,6 +300,26 @@ def specifics(text: str, seq: int) -> List[Specific]:
     return out
 
 
+# What helps them, what they want from the guide, what matters to them: the
+# preferences LongMemEval asks about and a coach is expected to remember. In
+# testing "journaling before bed is the one thing that helps me sleep" was missed.
+_PREFERENCE = re.compile(
+    r"\b(?:helps me|helped me|calms me|calmed me|relax(?:es|ed)? me|(?:the )?only thing that|"
+    r"makes? me feel (?:better|calm|safe|okay|ok)|wind(?:s|ing)? down|unwind|cope\b|coping|"
+    r"i (?:really )?(?:love|like|prefer|hate|can't stand|cannot stand)\b|my fav(?:ou?rite)?\b|"
+    r"what matters(?: most)? to me|(?:is|are) important to me|i want you to|i'd rather you|please don't|"
+    r"don't want you to|i need (?:you|him|her|them) to)",
+    re.I,
+)
+
+
+def unheard_preferences(said: Sequence[Tuple[int, str]], cited: Iterable[int]) -> List[Tuple[int, str]]:
+    """What they said helps them or matters to them, in messages no fact cites yet (questions aside)."""
+    cited = set(cited)
+    return [(seq, text) for seq, text in said
+            if seq not in cited and _PREFERENCE.search(text or "") and not (text or "").rstrip().endswith("?")]
+
+
 def missing_specifics(said: Sequence[Tuple[int, str]], facts: Iterable, entities: Iterable) -> List[Specific]:
     """
     Money, dates and things they named in these messages that no fact (or
@@ -416,7 +436,9 @@ RECALL_QUESTION = re.compile(
 
 _PAST = re.compile(
     r"\b(?:said|did|was|were|had|went|got|told|asked|happened|came|made|saw|felt|cried|yelled|called|texted|ate|"
-    r"left|brought|criticized|criticised|defended|ignored|missed|forgot|last|ago|yesterday)\b",
+    r"left|brought|criticized|criticised|defended|ignored|missed|forgot|last|ago|yesterday|lost|slipped|spent|"
+    r"won|paid|took|gave|found|kept|sent|fought|argued|broke|met|started|stopped|quit|declined|refused|tried|"
+    r"shoved|pushed|hit|apologized|apologised)\b",
     re.I,
 )
 _FUTURE = re.compile(
@@ -424,6 +446,72 @@ _FUTURE = re.compile(
     re.I,
 )
 _WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+# Anything coarser than days, or an absolute date: the model's reading stands.
+_COARSE = re.compile(
+    rf"\b(?!may\b){_MONTH}\b|\bmay\s+\d|\b(?:19|20)\d\d\b|"
+    r"\b(?:last|next|this|that)\s+(?:month|year|summer|winter|spring|fall|autumn)\b|\b(?:months?|years?)\s+ago\b|"
+    r"\b(?:christmas|thanksgiving|easter|diwali|eid|hanukkah|new year'?s?|birthday|anniversary)\b",
+    re.I,
+)
+_COUNT = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+          "eight": 8, "nine": 9, "ten": 10, "a couple of": 2, "a few": 3}
+_COUNT_RE = r"(\d{1,2}|a couple of|a few|an?|one|two|three|four|five|six|seven|eight|nine|ten)"
+
+
+def _relative_anchor(text: str, today, past: bool, future: bool):
+    """
+    The day a message points to relative to today ("yesterday", "on tuesday",
+    "last weekend", "two days ago"), and whether that's exact. None when it
+    gives a coarser or absolute time, more than one, or a recurring one
+    ("every sunday"). In testing the model filed "on tuesday i slipped" and
+    "last weekend" under the year before.
+    """
+    t = (text or "").lower()
+    if _COARSE.search(t):
+        return None
+    day = today.replace(hour=0, minute=0, second=0, microsecond=0)
+    found = []
+    if re.search(r"\byesterday\b", t):
+        found.append((day - timedelta(days=1), True))
+    if re.search(r"\btomorrow\b", t):
+        found.append((day + timedelta(days=1), True))
+    for m in re.finditer(rf"\b{_COUNT_RE}\s+(days?|weeks?)\s+ago\b", t):
+        n = int(m.group(1)) if m.group(1).isdigit() else _COUNT[m.group(1)]
+        found.append((day - timedelta(days=n * (7 if m.group(2).startswith("week") else 1)), m.group(2).startswith("day")))
+    for m in re.finditer(rf"\bin\s+{_COUNT_RE}\s+(days?|weeks?)\b", t):
+        n = int(m.group(1)) if m.group(1).isdigit() else _COUNT[m.group(1)]
+        found.append((day + timedelta(days=n * (7 if m.group(2).startswith("week") else 1)), m.group(2).startswith("day")))
+    named = {i for i, name in enumerate(_WEEKDAYS) if re.search(rf"\b{name}\b", t)}
+    if named and (re.search(r"\bevery\b", t) or len(named) > 1):
+        return None  # "every sunday", "monday or tuesday": no one day
+    if named:
+        target = named.pop()
+        name = _WEEKDAYS[target]
+        if re.search(rf"\blast\s+{name}\b", t):
+            past, future = True, False
+        elif re.search(rf"\b(?:next|this coming|coming)\s+{name}\b", t):
+            past, future = False, True
+        back = (day.weekday() - target) % 7 or 7
+        ahead = (target - day.weekday()) % 7 or 7
+        if past and not future:
+            found.append((day - timedelta(days=back), True))
+        elif future and not past:
+            found.append((day + timedelta(days=ahead), True))
+        else:
+            found.append((day - timedelta(days=back) if back <= ahead else day + timedelta(days=ahead), True))
+    if re.search(r"\blast\s+weekend\b", t):
+        back = (day.weekday() - 5) % 7
+        found.append((day - timedelta(days=back + 7 if day.weekday() >= 5 else back), False))
+    if re.search(r"\bthis\s+weekend\b", t):
+        found.append((day - timedelta(days=day.weekday() - 5) if day.weekday() >= 5
+                      else day + timedelta(days=5 - day.weekday()), False))
+    if re.search(r"\blast\s+week\b", t):
+        found.append((day - timedelta(days=7), False))
+    if re.search(r"\bnext\s+week\b", t):
+        found.append((day + timedelta(days=7), False))
+    if re.search(r"\b(?:today|tonight|this\s+(?:morning|afternoon|evening)|just now|right now)\b", t):
+        found.append((day, True))
+    return found[0] if len(found) == 1 else None
 
 
 def settle_date(when, said: str, today):
@@ -434,11 +522,18 @@ def settle_date(when, said: str, today):
     under next Sunday). A month and day without a year means the nearest one
     (the last one if the message tells it in the past, the next one if it's a
     plan); a weekday told in the past means the last one, a plan the next.
+    A day given relative to today ("yesterday", "on tuesday", "last weekend")
+    is counted from today; the model's reading stands only when it's within a
+    few days of a loose one ("last weekend").
     """
     if when is None:
         return None
     text = said or ""
     past, future = bool(_PAST.search(text)), bool(_FUTURE.search(text))
+    anchor = _relative_anchor(text, today, past, future)
+    if anchor is not None:
+        day, exact = anchor
+        return day if exact or abs((when.date() - day.date()).days) > 3 else when
     if (when.month, when.day) in dates_in(text) and not re.search(r"\b(?:19|20)\d\d\b", text):
         options = []
         for year in (today.year - 1, today.year, today.year + 1):

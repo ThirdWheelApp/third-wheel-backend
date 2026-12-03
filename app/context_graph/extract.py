@@ -23,7 +23,7 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from sqlalchemy.orm import Session as DBSession
 
@@ -124,6 +124,8 @@ class Stats:
     shareable: int = 0
     protected: int = 0
     safety_kept: int = 0
+    confirm_misfiled: int = 0
+    preferences_missing: int = 0
     entities_new: int = 0
     links: int = 0
     raised: int = 0
@@ -183,6 +185,21 @@ def _keeps_most(old: str, new: str, share: float = 0.5) -> bool:
     """Whether the new text keeps at least half of what the old one said."""
     before = set(tokens(old))
     return not before or len(before & set(tokens(new))) / len(before) >= share
+
+
+def _quote_backs(fact_text: str, quote: str, ignore: Set[str]) -> bool:
+    """
+    Whether a quote is about what a fact says: two words in common, or 40% of
+    the fact's (the couple's own names aside). "a walk with biscuit is the only
+    thing that calms me down" shares only "biscuit" with "Biscuit was happy to
+    see her when she returned".
+    """
+    fact = set(tokens(fact_text)) - ignore
+    said = set(tokens(quote)) - ignore
+    if not fact or not said:
+        return True
+    shared = fact & said
+    return len(shared) >= 2 or len(shared) / len(fact) >= 0.4
 
 
 def _short_ids(ids: Sequence[str], prefix: str) -> Dict[str, str]:
@@ -539,6 +556,7 @@ class _ChunkContext:
     partner_name: str
     owner_name: str
     agenda_handles: Dict[str, str]
+    names: Set[str] = field(default_factory=set)  # the couple's names, as tokens
 
 
 def _apply(merger: "_Merger", payload: Dict[str, Any], ctx: _ChunkContext) -> None:
@@ -630,6 +648,14 @@ def _apply(merger: "_Merger", payload: Dict[str, Any], ctx: _ChunkContext) -> No
         row = merger._fact_row(target) if target else None
         if op in ("confirm", "update", "supersede") and row is None:
             op = "add"
+        if op == "confirm" and not _quote_backs(row.text, quote, ctx.names):
+            # In testing "a walk with biscuit is the only thing that calms me down" was filed as
+            # saying again that "Biscuit was happy to see her", and the habit was lost. A quote about
+            # something else is never filed under a fact; what it says that's new becomes its own fact.
+            merger.stats.confirm_misfiled += 1
+            if _keeps_most(text, row.text):
+                continue
+            op, row = "add", None
         if op == "update" and not _keeps_most(row.text, text):
             # An update adds or corrects a detail; one that drops most of the old fact is
             # really something new ("gambling started in August" overwritten by "work is slow").
@@ -787,7 +813,9 @@ async def extract_chunk(
     forget = [t.lower() for t in forget_terms if t]
     context = _ChunkContext(lines=lines, allowed=allowed, couple=couple, about_ids=about_ids, forget=forget,
                             owner_uuid=owner_uuid, partner_name=partner_name, owner_name=owner_name,
-                            agenda_handles=agenda_handles)
+                            agenda_handles=agenda_handles,
+                            names=set(tokens(" ".join([owner_name or "", partner_name or ""]
+                                                      + [n for _, n in (partners or [])]))))
     _apply(merger, payload, context)
 
     # Gleaning (GraphRAG's second look, aimed by code): amounts, dates and named
@@ -796,23 +824,27 @@ async def extract_chunk(
             and not _SAFETY.search(l.text) and not _LOGISTICS.search(l.text)
             and not any(re.search(rf"\b{re.escape(t)}\b", l.text.lower()) for t in forget)]
     missing = grounding.missing_specifics(said, graph.active_facts(), graph.entities.values())
-    if missing:
+    preferences = grounding.unheard_preferences(said, merger.cited)
+    if missing or preferences:
         candidates = candidates_for_extraction(graph, chunk_text)
         merger.ent_handles = _short_ids(list(graph.entities), "e")
         merger.fact_handles = _short_ids([f.id for f in candidates], "f")
         merger.ref_to_entity, merger.ref_to_fact = {}, {}
         before = merger.stats.added + merger.stats.updated + merger.stats.confirmed
-        note = (
-            "\n\nSTILL MISSING: these specifics from this part of the conversation are not in any fact yet:\n"
-            + "\n".join(f'- "{m.label}" (message {m.seq})' for m in missing[:8])
-            + "\nFor each one worth remembering, add a fact or update the fact it belongs to, quoting the person's "
-            "words as before. Skip anything the rules say never to record. Return only these changes."
-        )
+        note = "\n\nSTILL MISSING from this part of the conversation, not in any fact yet:"
+        if missing:
+            note += "\nSpecifics:\n" + "\n".join(f'- "{m.label}" (message {m.seq})' for m in missing[:8])
+        if preferences:
+            note += "\nWhat they said helps them or matters to them:\n" + "\n".join(
+                f'- "{text[:200]}" (message {seq})' for seq, text in preferences[:5])
+        note += ("\nFor each one worth remembering, add a fact or update the fact it belongs to, quoting the "
+                 "person's words as before. Skip anything the rules say never to record. Return only these changes.")
         payload = await ask(_render_known(graph, candidates, merger.ent_handles, merger.fact_handles), note)
         if payload is not None:
             _apply(merger, payload, context)
         merger.stats.gleaned = merger.stats.added + merger.stats.updated + merger.stats.confirmed - before
         merger.stats.missing_specifics = len(grounding.missing_specifics(said, graph.active_facts(), graph.entities.values()))
+        merger.stats.preferences_missing = len(grounding.unheard_preferences(said, merger.cited))
 
     if not couple:
         net = re.compile(_SAFETY_NET + (
