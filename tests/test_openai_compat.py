@@ -123,3 +123,45 @@ def test_anthropic_failure_falls_back_for_text_json_and_streams(monkeypatch):
     assert text.text == "from the fallback"
     assert payload == {"ok": True}
     assert streamed == "from the fallback" and result.stop_reason == "end_turn"
+
+
+def test_whole_completions_are_streamed_and_survive_a_cloudflare_timeout(monkeypatch):
+    """A long structured answer is streamed, so the proxy's 100-second limit never cuts it off; a 524 is retried."""
+    import asyncio
+    import json
+
+    import httpx
+
+    from app.llm import openai_compat as oc
+
+    calls = []
+    sse = (
+        b'data: {"choices":[{"delta":{"content":"{\\"a\\": "}}]}\n\n'
+        b'data: {"choices":[{"delta":{"content":"1}"},"finish_reason":"stop"}],'
+        b'"usage":{"prompt_tokens":5,"completion_tokens":3}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+
+    def handler(request):
+        calls.append(json.loads(request.content))
+        if len(calls) == 1:
+            return httpx.Response(524)
+        return httpx.Response(200, content=sse, headers={"content-type": "text/event-stream"})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(oc.httpx, "AsyncClient", lambda *a, **k: real(transport=httpx.MockTransport(handler), **k))
+    monkeypatch.setattr(oc.settings, "OPENAI_COMPAT_BASE_URL", "http://gateway.test/v1")
+    monkeypatch.setattr(oc.settings, "OPENAI_COMPAT_API_KEY", "test-key")
+
+    async def no_wait(_):
+        return None
+
+    monkeypatch.setattr(oc.asyncio, "sleep", no_wait)
+    schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"], "additionalProperties": False}
+    result = asyncio.run(oc.complete(system="s", messages=[{"role": "user", "content": "hi"}], max_tokens=8000,
+                                     timeout=10, max_retries=2, schema=schema))
+    assert result["text"] == '{"a": 1}'
+    assert result["stop_reason"] == "end_turn" and result["output_tokens"] == 3
+    assert len(calls) == 2
+    assert calls[1]["stream"] is True and calls[1]["response_format"]["type"] == "json_schema"
+    assert calls[1]["max_tokens"] == 4096   # structured calls get the larger output cap

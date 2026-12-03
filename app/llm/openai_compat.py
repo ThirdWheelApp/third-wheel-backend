@@ -192,6 +192,69 @@ def _stop_reason(finish: Optional[str]) -> Optional[str]:
     return {"stop": "end_turn", "length": "max_tokens"}.get(finish or "", finish)
 
 
+# Cloudflare (in front of the self-hosted gateway) answers 520-524, and 524
+# whenever the origin hasn't started answering within 100 seconds.
+_RETRYABLE = (429, 500, 502, 503, 504, 520, 521, 522, 523, 524)
+
+
+async def _collect_stream(
+    body: Dict[str, Any], *, timeout: float, max_retries: int, priority: bool = False,
+) -> Dict[str, Any]:
+    """
+    Make a completion by streaming it and putting the pieces together. A long
+    answer then starts arriving within seconds, so the 100-second limit of the
+    proxy in front of the gateway never cuts off a structured answer (recaps,
+    context-graph extraction) that takes longer to write.
+    """
+    last: Optional[Exception] = None
+    for attempt in range(max_retries + 1):
+        parts: List[str] = []
+        usage: Dict[str, Any] = {}
+        finish: Optional[str] = None
+        retry = True
+        try:
+            async with _gate(priority):
+                async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, read=timeout)) as client:
+                    async with client.stream("POST", _url(), headers=_headers(), json=body) as response:
+                        if response.status_code != 200:
+                            last = ProviderError(f"HTTP {response.status_code}")
+                            retry = response.status_code in _RETRYABLE
+                        else:
+                            done = False
+                            async for line in response.aiter_lines():
+                                if not line.startswith("data: "):
+                                    continue
+                                data = line[6:].strip()
+                                if data == "[DONE]":
+                                    done = True
+                                    break
+                                try:
+                                    event = json.loads(data)
+                                except ValueError:
+                                    continue
+                                if event.get("usage"):
+                                    usage = event["usage"]
+                                for choice in event.get("choices") or []:
+                                    if choice.get("finish_reason"):
+                                        finish = choice["finish_reason"]
+                                    delta = (choice.get("delta") or {}).get("content")
+                                    if delta:
+                                        parts.append(delta)
+                            if done or finish:
+                                return {
+                                    "choices": [{"message": {"content": "".join(parts)}, "finish_reason": finish}],
+                                    "usage": usage,
+                                }
+                            last = ProviderError("stream ended without completion")
+        except (httpx.HTTPError, ValueError) as exc:
+            last = exc
+        if not retry:
+            break
+        if attempt < max_retries:
+            await asyncio.sleep(min(4.0, 0.6 * (2 ** attempt)) + random.random() * 0.3)
+    raise ProviderError(f"request failed: {type(last).__name__ if last else 'unknown'}")
+
+
 async def _post_with_retries(
     body: Dict[str, Any], *, timeout: float, max_retries: int, priority: bool = False,
 ) -> Dict[str, Any]:
@@ -204,7 +267,7 @@ async def _post_with_retries(
             if response.status_code == 200:
                 return response.json()
             last = ProviderError(f"HTTP {response.status_code}")
-            if response.status_code not in (429, 500, 502, 503, 504):
+            if response.status_code not in _RETRYABLE:
                 break
         except (httpx.HTTPError, ValueError) as exc:
             last = exc
@@ -223,9 +286,9 @@ async def complete(
     schema: Optional[Dict[str, Any]] = None,
     priority: bool = False,
 ) -> Dict[str, Any]:
-    """Non-streaming completion: {"text", "stop_reason", "input_tokens", "output_tokens", "notes"}."""
-    body, notes = _payload(system=system, messages=messages, max_tokens=max_tokens, stream=False, schema=schema)
-    data = await _post_with_retries(body, timeout=timeout, max_retries=max_retries, priority=priority)
+    """Whole completion: {"text", "stop_reason", "input_tokens", "output_tokens", "notes"}."""
+    body, notes = _payload(system=system, messages=messages, max_tokens=max_tokens, stream=True, schema=schema)
+    data = await _collect_stream(body, timeout=timeout, max_retries=max_retries, priority=priority)
     choice = (data.get("choices") or [{}])[0]
     usage = data.get("usage") or {}
     return {

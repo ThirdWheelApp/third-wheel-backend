@@ -463,7 +463,8 @@ async def extract_chunk(
             model=settings.utility_model,
             max_tokens=4000,
             effort="low",
-            timeout=150.0,
+            # Background work: under load the self-hosted model can queue it for minutes.
+            timeout=300.0,
         )
     except LLMError as exc:
         logger.warning("context_graph_extract_failed scope=%s error=%s", scope, type(exc).__name__)
