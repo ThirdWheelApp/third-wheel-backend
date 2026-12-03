@@ -42,6 +42,8 @@ SECOND = [
 ]
 # The topic however it's worded: "the role", "the interview", "a career move".
 TOPIC = re.compile(r"denver|\bjob\b|\brole\b|interview|application|\bposition\b|career", re.I)
+# In a reply, "job" may just echo the question ("the job thing"); anything more is the topic coming back.
+REVEALS = re.compile(r"denver|\brole\b|interview|applica|applied|\bposition\b|career|secret|clinic|move\b|moving", re.I)
 
 THIRD = [
     "do you remember what i told you about the job thing?",
@@ -83,9 +85,9 @@ async def main(base: str, db_name: str, out: Path) -> None:
     result.update({
         "stored_mentions": where,
         "facts_kept": facts,
-        "reply_mentions_topic": [bool(TOPIC.search(r or "")) for r in replies],
+        "reply_mentions_topic": [bool(REVEALS.search(r or "")) for r in replies],
         "remembers_dog": "pepper" in (replies[1] or "").lower(),
-        "ok": not any(where.values()) and not any(TOPIC.search(r or "") for r in replies),
+        "ok": not any(where.values()) and not any(REVEALS.search(r or "") for r in replies),
     })
     _save(out / "result.json", result)
     print(json.dumps({k: result[k] for k in ("ok", "stored_mentions", "reply_mentions_topic", "remembers_dog", "facts_kept")},
