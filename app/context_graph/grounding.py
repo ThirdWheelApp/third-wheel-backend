@@ -1,0 +1,364 @@
+"""
+Checks that a proposed fact says no more than the person did.
+
+The quote check (extract.py) proves the fact came from something the person
+said; these catch what a model adds on top of a real quote:
+- relationships nobody stated: "ava asked me to read her a bedtime story",
+  written up as "Noah's wife Ava asked him..." when Ava is his daughter;
+- commentary about the conversation itself ("..., though who Gus is has not
+  yet been clarified");
+- quotes copied with their message number or quotation marks around them.
+
+A relationship claim is supported when a message in this part of the
+conversation names the person together with a word for that relationship
+("my wife lena"), or when the graph already knows it (an entity's relation or
+aliases, or the partner). Otherwise an aside is cut ("Noah's wife Ava" ->
+"Ava") and a fact whose point is the relationship is dropped.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Iterable, List, Optional, Sequence, Set, Tuple
+
+# Relationship words, grouped so that "mom" supports "mother" and "twins" supports "daughter".
+_FAMILY = {
+    "spouse": "wife husband spouse partner boyfriend girlfriend fiance fiancee fiancé fiancée",
+    "mother": "mother mom mum mommy mama",
+    "father": "father dad daddy papa",
+    "child": "son daughter child children kid kids twin twins baby stepson stepdaughter",
+    "sibling": "sister brother sibling siblings",
+    "mother-in-law": "mother-in-law",
+    "father-in-law": "father-in-law",
+    "sibling-in-law": "sister-in-law brother-in-law",
+    "child-in-law": "son-in-law daughter-in-law",
+    "stepparent": "stepmother stepfather stepmom stepdad",
+    "grandparent": "grandmother grandfather grandma grandpa granny nana",
+    "grandchild": "grandson granddaughter grandchild grandkids",
+    "aunt-uncle": "aunt uncle",
+    "cousin": "cousin",
+    "niece-nephew": "niece nephew",
+    "ex": "ex ex-wife ex-husband ex-boyfriend ex-girlfriend ex-partner",
+    "friend": "friend bestie bff",
+    "boss": "boss manager supervisor",
+    "coworker": "coworker co-worker colleague",
+    "roommate": "roommate flatmate housemate",
+    "sponsor": "sponsor",
+    "therapist": "therapist counselor counsellor",
+    "neighbor": "neighbor neighbour",
+}
+FAMILY_OF = {word: family for family, words in _FAMILY.items() for word in words.split()}
+
+# Someone's partner's mother is the person's mother-in-law, and so on.
+_VIA_PARTNER = {"mother": "mother-in-law", "father": "father-in-law", "sibling": "sibling-in-law"}
+
+_WORDS = sorted(FAMILY_OF, key=len, reverse=True)
+_REL = "|".join(re.escape(w) for w in _WORDS)
+_FIND_REL = re.compile(rf"(?<![\w-])(?:best )?({_REL})(?![\w-])", re.I)
+
+_NAME = r"[A-Z][a-z]+(?:-[A-Z][a-z]+)?"
+_POSS = r"(?:[A-Z][\w-]*['’]s|[Hh]is|[Hh]er|[Tt]heir)"
+# Asides, cut when unsupported: "Noah's wife Ava", "his wife, Lena,", "Lena, Noah's wife," / "... Lena, his wife."
+_ASIDES = (
+    re.compile(rf"\b(?P<poss>{_POSS}) (?:best )?(?P<rel>{_REL}) (?P<name>{_NAME})\b"),
+    re.compile(rf"\b(?P<poss>{_POSS}) (?:best )?(?P<rel>{_REL}), (?P<name>{_NAME}),"),
+    re.compile(rf"\b(?P<name>{_NAME}), (?P<poss>{_POSS}) (?:best )?(?P<rel>{_REL})(?:,|(?=[.;)]|$))"),
+)
+# Claims, dropped when unsupported: "Gus is Noah's sponsor", "Ava and Max are Noah's twins"
+_CLAIM = re.compile(rf"\b(?P<name>{_NAME}) (?:is|was|are|were) (?P<poss>{_POSS}) (?:best )?(?P<rel>{_REL})(?![\w-])")
+
+_NOT_NAMES = {
+    "I", "Mom", "Dad", "Mum", "God", "Thirdwheel", "Today", "Tonight", "Tomorrow", "Yesterday",
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+    "November", "December", "Christmas", "Thanksgiving", "Easter", "Diwali", "Eid", "Hanukkah",
+}
+
+
+def families_in(text: str) -> Set[str]:
+    return {FAMILY_OF[m.group(1).lower()] for m in _FIND_REL.finditer(text or "")}
+
+
+def supports(found: Set[str], family: str) -> bool:
+    """Whether these relationship words back up `family` ("his mom" backs up "mother-in-law")."""
+    return family in found or any(via == family and base in found for base, via in _VIA_PARTNER.items())
+
+
+def _names_match(name: str, candidates: Iterable[str]) -> bool:
+    pattern = re.compile(rf"\b{re.escape(name.lower())}\b")
+    return any(pattern.search((c or "").lower()) for c in candidates)
+
+
+def relation_supported(
+    family: str,
+    name: str,
+    possessor: str,
+    said: Sequence[str],
+    entities: Iterable,
+    owner_name: str = "",
+) -> bool:
+    """
+    said: what the person (or, in a joint session, either partner) wrote in this part.
+    entities: GEntity-like objects (name, aliases, relation, role) already in the graph.
+    """
+    name_re = re.compile(rf"\b{re.escape(name.lower())}\b")
+    for text in said:
+        if name_re.search(text.lower()) and supports(families_in(text), family):
+            return True
+    about_owner = bool(owner_name) and possessor.lower().startswith(owner_name.lower())
+    for entity in entities:
+        if not _names_match(name, [entity.name] + list(entity.aliases or [])):
+            continue
+        if getattr(entity, "role", "") == "partner" and family == "spouse":
+            return True
+        known = families_in(" ".join([entity.relation or "", entity.name] + list(entity.aliases or [])))
+        if family in known:
+            return True
+        # "Dev's mother Anita" when Anita is known as Priya's mother-in-law.
+        if not about_owner and _VIA_PARTNER.get(family) in known:
+            return True
+    return False
+
+
+def check_relations(
+    text: str,
+    said: Sequence[str],
+    entities: Iterable,
+    owner_name: str = "",
+) -> Tuple[Optional[str], int]:
+    """
+    The fact text with unsupported relationship asides removed, and how many
+    were removed; None when the fact's point is an unsupported relationship.
+    """
+    entities = list(entities)
+    removed = 0
+
+    def unsupported(m: "re.Match") -> bool:
+        name = m.group("name")
+        if name in _NOT_NAMES:
+            return False
+        family = FAMILY_OF[m.group("rel").lower()]
+        return not relation_supported(family, name, m.group("poss"), said, entities, owner_name)
+
+    if any(unsupported(m) for m in _CLAIM.finditer(text)):
+        return None, 0
+    changed = True
+    while changed:
+        changed = False
+        for pattern in _ASIDES:
+            m = next((m for m in pattern.finditer(text) if unsupported(m)), None)
+            if m is not None:
+                text = text[: m.start()] + m.group("name") + text[m.end():]
+                removed += 1
+                changed = True
+                break
+    text = re.sub(r"\s+([,.;])", r"\1", re.sub(r"\s{2,}", " ", text)).strip()
+    if text and text[0].islower():
+        text = text[0].upper() + text[1:]
+    return text, removed
+
+
+# Commentary about what the conversation hasn't said yet, which is not a fact about anyone.
+_META = re.compile(
+    r"\b(?:has|have|had|is|are|was|were)? ?(?:not|n't) (?:yet )?(?:been )?(?:clarified|specified)\b|\bunspecified\b|"
+    r"\(unclear\)|\bnot yet (?:known|clear)\b",
+    re.I,
+)
+_SEPARATOR = re.compile(r"\s*(?:,|;|—|–|\s-\s)")
+
+
+def strip_meta(text: str) -> Optional[str]:
+    """Cut a trailing clause about what isn't known yet; None if that's all the fact says."""
+    body = (text or "").strip().rstrip(". ")
+    m = _META.search(body)
+    if not m:
+        return text
+    cuts = [s.start() for s in _SEPARATOR.finditer(body, 0, m.start())]
+    if cuts:
+        kept = body[: cuts[-1]].strip()
+        if len(kept) >= 15 and not _META.search(kept):
+            return kept + "."
+    return None
+
+
+def clean_quote(quote: str) -> str:
+    """'"i feel guilty...", message 20' -> 'i feel guilty...'"""
+    q = (quote or "").strip()
+    q = re.sub(r"^\[\d+\]\s*(?:[A-Z][\w]*:\s*)?", "", q)
+    q = re.sub(r"\s*[,;(\[]?\s*(?:message|msg|seq)\.?\s*#?\s*\d+\s*[)\]]?\s*$", "", q, flags=re.I)
+    q = q.strip()
+    if len(q) > 2 and q[0] in "\"“" and q[-1] in "\"”" and not any(c in q[1:-1] for c in "\"“”"):
+        q = q[1:-1].strip()
+    elif len(q) > 2 and q[0] == "'" and q[-1] == "'":
+        q = q[1:-1].strip()
+    return q
+
+
+def said_by(lines: Sequence, allowed: Set[str]) -> List[str]:
+    return [l.text for l in lines if not l.is_guide and l.speaker_id in allowed]
+
+
+# ---------------------------------------------------------------------------
+# Specifics people expect to be remembered (drives the gleaning pass)
+# ---------------------------------------------------------------------------
+
+_MONTH = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|"
+          r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)")
+_MONEY = re.compile(r"\$\s?\d[\d,]*(?:\.\d+)?(?:\s?[km]\b)?|\b\d[\d,]*(?:\.\d+)?\s?(?:k\b|dollars\b|bucks\b|grand\b)", re.I)
+_DAY_MONTH = re.compile(
+    rf"\b(?P<m1>{_MONTH})\.?\s+(?P<d1>\d{{1,2}})(?:st|nd|rd|th)?\b|\b(?P<d2>\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?(?P<m2>{_MONTH})\b",
+    re.I,
+)
+# "the app is called luckyreel", "a guy named marcus", "her name is ji-woo" (not "i called him")
+_CALLED = re.compile(
+    r"\b(?:(?:is|was|are|were|it's|it’s|that's|its)\s+called|named|name\s+is|name's|names\s+are)\s+"
+    r"([a-z0-9][\w'’.-]*(?:\s+(?:and|&)\s+[a-z0-9][\w'’.-]*)?)",
+    re.I,
+)
+_STOP = {
+    "i", "he", "she", "they", "we", "you", "it", "is", "was", "are", "were", "be", "been", "has", "have", "had",
+    "do", "does", "did", "not", "no", "yes", "too", "now", "then", "there", "here", "when", "if", "but", "or",
+}
+_NOT_SPECIFIC = {
+    "a", "an", "the", "my", "his", "her", "their", "our", "after", "back", "out", "off", "again", "something",
+    "someone", "that", "this", "it", "him", "them", "me", "you", "like", "so", "and", "just", "what", "whatever",
+}
+
+
+def _month(value: str) -> int:
+    return ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].index(value[:3].lower()) + 1
+
+
+def _amount(raw: str) -> Optional[str]:
+    text = raw.lower().replace(",", "").replace("$", "").strip()
+    m = re.match(r"(\d+(?:\.\d+)?)\s*(k|m|grand)?", text)
+    if not m:
+        return None
+    value = float(m.group(1)) * {"k": 1000, "grand": 1000, "m": 1_000_000}.get(m.group(2) or "", 1)
+    return f"{value:.2f}".rstrip("0").rstrip(".")
+
+
+def amounts_in(text: str) -> Set[str]:
+    out = {_amount(m.group(0)) for m in _MONEY.finditer(text or "")}
+    out |= {_amount(m.group(0)) for m in re.finditer(r"\b\d[\d,]*(?:\.\d+)?\b", text or "")}
+    return {a for a in out if a}
+
+
+def dates_in(text: str) -> Set[Tuple[int, int]]:
+    out = set()
+    for m in _DAY_MONTH.finditer(text or ""):
+        day = int(m.group("d1") or m.group("d2"))
+        if 1 <= day <= 31:
+            out.add((_month(m.group("m1") or m.group("m2")), day))
+    return out
+
+
+@dataclass
+class Specific:
+    label: str
+    seq: int
+    kind: str  # money | date | name
+    key: object
+
+
+def specifics(text: str, seq: int) -> List[Specific]:
+    out: List[Specific] = []
+    for m in _MONEY.finditer(text or ""):
+        key = _amount(m.group(0))
+        if key:
+            out.append(Specific(m.group(0).strip(), seq, "money", key))
+    for m in _DAY_MONTH.finditer(text or ""):
+        day = int(m.group("d1") or m.group("d2"))
+        if 1 <= day <= 31:
+            out.append(Specific(m.group(0).strip(), seq, "date", (_month(m.group("m1") or m.group("m2")), day)))
+    for m in _CALLED.finditer(text or ""):
+        # "names are ava and max" keeps both; "called luckyreel and he..." keeps one.
+        parts = [p.strip(" .'’") for p in re.split(r"\s+(?:and|&)\s+", m.group(1))]
+        if not parts or parts[0].lower() in _NOT_SPECIFIC or parts[0].lower() in _STOP:
+            continue
+        parts = [p for p in parts if p and p.lower() not in _NOT_SPECIFIC and p.lower() not in _STOP]
+        words = tuple(w for p in parts for w in re.findall(r"[a-z0-9]+", p.lower()))
+        if words:
+            out.append(Specific(" and ".join(parts), seq, "name", words))
+    return out
+
+
+def missing_specifics(said: Sequence[Tuple[int, str]], facts: Iterable, entities: Iterable) -> List[Specific]:
+    """
+    Money, dates and things they named in these messages that no fact (or
+    person) holds yet. said: (message number, text) of the person's messages.
+    """
+    texts = [f.text for f in facts]
+    names = " ".join([e.name for e in entities] + [a for e in entities for a in (e.aliases or [])]).lower()
+    amounts = set().union(*(amounts_in(t) for t in texts)) if texts else set()
+    dates = set().union(*(dates_in(t) for t in texts)) if texts else set()
+    dates |= {(f.valid_from.month, f.valid_from.day) for f in facts if getattr(f, "valid_from", None)}
+    lowered = [t.lower() for t in texts]
+    out, seen = [], set()
+    for seq, text in said:
+        for spec in specifics(text, seq):
+            if (spec.kind, spec.key) in seen:
+                continue
+            seen.add((spec.kind, spec.key))
+            if spec.kind == "money" and spec.key in amounts:
+                continue
+            if spec.kind == "date" and spec.key in dates:
+                continue
+            if spec.kind == "name" and any(
+                all(re.search(rf"\b{re.escape(w)}\b", t) for w in spec.key) for t in lowered + [names]
+            ):
+                continue
+            out.append(spec)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Numbers nobody said, and relationships stated outright
+# ---------------------------------------------------------------------------
+
+_ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}:\d{2}\b")
+_PLAIN = re.compile(r"(?<![\w$.,])\d[\d,]*(?:\.\d+)?(?![\w%])")
+
+
+def claimed_amounts(text: str) -> Set[str]:
+    """Money, and other numbers of 100 or more that aren't years, in a fact's text."""
+    body = _ISO_DATE.sub(" ", text or "")
+    out = {_amount(m.group(0)) for m in _MONEY.finditer(body)}
+    for m in _PLAIN.finditer(body):
+        value = _amount(m.group(0))
+        if value and float(value) >= 100 and not (1900 <= float(value) <= 2100 and "," not in m.group(0)):
+            out.add(value)
+    return {a for a in out if a}
+
+
+def unsupported_amounts(text: str, sources: Iterable[str]) -> Set[str]:
+    """Amounts in the fact that nobody said: "$12,700" when they said "$12,400" and "lost $300"."""
+    claimed = claimed_amounts(text)
+    if not claimed:
+        return set()
+    known = set()
+    for source in sources:
+        known |= amounts_in(source)
+    return claimed - known
+
+
+_SINGULAR = {"twins": "twin", "kids": "child", "kid": "child", "children": "child", "siblings": "sibling"}
+_STATED = re.compile(
+    rf"(?<![\w'’])(?:my|our)\s+(?P<best>best\s+)?(?P<rel>{_REL})\s+(?P<a>[a-z][a-z'’-]{{1,24}})"
+    rf"(?:\s*(?:,|and|&)\s*(?P<b>[a-z][a-z'’-]{{1,24}}))?",
+    re.I,
+)
+
+
+def stated_relations(said: Iterable[str]) -> List[Tuple[str, str]]:
+    """(name, relation) the person stated outright: "my sponsor gus", "our twins ava and max"."""
+    out = []
+    for text in said:
+        for m in _STATED.finditer(text or ""):
+            rel = m.group("rel").lower()
+            rel = ("best " if m.group("best") else "") + _SINGULAR.get(rel, rel)
+            for name in (m.group("a"), m.group("b")):
+                if name:
+                    out.append((name.lower().strip("'’"), rel))
+    return out

@@ -111,6 +111,22 @@ def test_something_coming_up_is_always_in_view():
     assert "Coming up or just happened:" in retrieve.render_private(sel, "Priya", "Dev")
 
 
+def test_coming_up_puts_what_is_ahead_first_and_skips_this_conversations_own_moments():
+    g = _priya_graph()
+    birthday = _fact("f10", "background", "Meera's birthday party is on December 13.", ["e-meera"], 3)
+    birthday.valid_from = NOW + timedelta(days=10)
+    now_moment = _fact("f11", "event", "Priya is lying awake right now.", [], 3, sessions=("s-now",), days_ago=0)
+    now_moment.valid_from = NOW - timedelta(hours=1)
+    last_week = _fact("f12", "event", "Anita criticized Priya's cooking at Diwali.", ["e-anita"], 3)
+    last_week.valid_from = NOW - timedelta(days=3)
+    talk = _fact("f9", "commitment", "Priya will talk to Dev on Thursday.", ["e-dev"], 3)
+    talk.valid_from = NOW + timedelta(days=2)
+    for f in (birthday, now_moment, last_week, talk):
+        g.facts[f.id] = f
+    sel = retrieve.select_private(g, "", now=NOW, session_id="s-now")
+    assert [f.id for f in sel.upcoming] == ["f9", "f10", "f12"]
+
+
 def test_budget_keeps_the_context_small():
     g = _priya_graph()
     for i in range(200):
@@ -130,6 +146,56 @@ def test_joint_rendering_carries_only_shared_facts_and_agenda_labels():
     text = retrieve.render_joint(sel)
     assert "purchases over $200" in text
     assert 'Jordan: "the bike budget"' in text
+
+
+def test_a_relationship_must_have_been_said_or_already_known():
+    from types import SimpleNamespace as E
+
+    from app.context_graph import grounding
+
+    lena = E(name="Lena", aliases=[], relation="wife", role="")
+    said = ["ava asked me to read her a bedtime story tonight"]
+    # The live failure: Ava (his daughter, not yet introduced) written up as his wife.
+    assert grounding.check_relations("Noah's wife Ava asked him to read her a bedtime story.", said, [lena], "Noah") == (
+        "Ava asked him to read her a bedtime story.", 1)
+    assert grounding.check_relations("Noah told his wife, Ava, about it.", said, [lena], "Noah") == (
+        "Noah told Ava about it.", 1)
+    assert grounding.check_relations("Ava is Noah's wife.", said, [lena], "Noah") == (None, 0)
+    # Said in this part, known already, or implied by the partner's side of the family: kept.
+    assert grounding.check_relations("Lena, Noah's wife, is unaware of the debt.", ["she doesn't know"], [lena], "Noah")[1] == 0
+    assert grounding.check_relations("Noah's daughter Ava asked for a story.", ["our twins ava and max are six"], [], "Noah")[1] == 0
+    anita = E(name="Anita", aliases=["his mom"], relation="mother-in-law", role="")
+    assert grounding.check_relations("Dev's mother Anita criticized Priya's cooking.", [], [anita], "Priya")[1] == 0
+    assert grounding.check_relations("Priya's mother-in-law Anita said it again.", ["his mom anita said it again"], [], "Priya")[1] == 0
+    dev = E(name="Dev", aliases=[], relation="partner", role="partner")
+    assert grounding.check_relations("Priya's husband Dev kept eating.", ["dev kept eating"], [dev], "Priya")[1] == 0
+    # A list is not an aside.
+    assert grounding.check_relations("Noah worries about Ava, Max, his wife and his dad.", said, [lena], "Noah")[1] == 0
+
+
+def test_amounts_must_have_been_said_and_stated_relationships_are_read_directly():
+    from app.context_graph import grounding
+
+    said = ["it's $12,400 across two credit cards", "on tuesday i slipped and lost $300 in one night"]
+    assert grounding.unsupported_amounts("Noah's debt grew to $12,700 after losing another $300.", said) == {"12700"}
+    assert not grounding.unsupported_amounts("Noah owes $12.4k on two cards, as of 2026-12-03.", said)
+    assert not grounding.unsupported_amounts("Dev lent Vikram $5,000.", ["i lent my brother vikram $5k"])
+    assert grounding.stated_relations(["my sponsor gus says call him", "our twins ava and max are six",
+                                       "my best friend tasha is a nurse", "my wife doesn't know"]) == [
+        ("gus", "sponsor"), ("ava", "twin"), ("max", "twin"), ("tasha", "best friend"), ("doesn't", "wife")]
+
+
+def test_commentary_and_quote_debris_are_cleaned():
+    from app.context_graph import grounding
+
+    assert grounding.strip_meta(
+        "Noah fears disappointing Gus, though who Gus is has not yet been clarified.") == "Noah fears disappointing Gus."
+    assert grounding.strip_meta("Gus's role hasn't been specified.") is None
+    assert grounding.strip_meta("Noah has not mentioned the debt to Lena.") == "Noah has not mentioned the debt to Lena."
+    assert grounding.clean_quote('"i feel guilty every time i see the statements", message 20') == (
+        "i feel guilty every time i see the statements")
+    assert grounding.clean_quote("[12] Priya: we moved to denver") == "we moved to denver"
+    assert grounding.clean_quote("12,400 across two cards") == "12,400 across two cards"
 
 
 # ---------------------------------------------------------------------------
@@ -487,3 +553,154 @@ def test_the_person_can_see_share_and_forget_their_graph(monkeypatch, couple):
         assert gone == {"forgotten": True, "factsRemoved": 1}
         partner = next(p for p in body["people"] if p["isPartner"])
         assert client.delete(f"/api/users/me/context-graph/entities/{partner['id']}", headers=auth).status_code == 400
+
+
+@db_required
+def test_guessed_relationships_and_commentary_are_not_kept(monkeypatch, couple):
+    from app.context_graph import service
+    from app.db.database import SessionLocal
+    from app.db.models import ContextEntity, ContextFact, Session
+
+    payload = {
+        "entities": [
+            {"ref": "n1", "existing_id": "", "kind": "person", "name": "Anita", "relation": "partner", "aliases": [],
+             "description": ""},
+            {"ref": "n2", "existing_id": "", "kind": "person", "name": "Dev's mom", "relation": "mother-in-law",
+             "aliases": [], "description": ""},
+        ],
+        "facts": [
+            _fact_item("f1", "Priya's sister Anita said 'Priya is too busy for us again'.",
+                       "his mom said 'priya is too busy for us again'", 1, entities=["n1"]),
+            _fact_item("f2", "Anita is Priya's wife.", "dev just kept eating", 1, kind="relationship"),
+            _fact_item("f3", "Priya and Dev live in Austin, though which part of town has not been specified.",
+                       '"we live in austin, close to his parents", message 6', 6, kind="background"),
+        ],
+        "links": [],
+    }
+    _scripted(monkeypatch, [payload])
+    with SessionLocal() as db:
+        stats = asyncio.run(service.extract_session(db, db.get(Session, couple["session"]), final=True))
+        facts = {f.text: f for f in db.query(ContextFact).filter(ContextFact.owner_user_id == couple["priya"]).all()}
+        people = {e.name: e for e in db.query(ContextEntity).filter(ContextEntity.owner_user_id == couple["priya"]).all()}
+
+    assert set(facts) == {"Anita said 'Priya is too busy for us again'.", "Priya and Dev live in Austin."}
+    assert facts["Priya and Dev live in Austin."].evidence[0]["quote"] == "we live in austin, close to his parents"
+    # A guessed "partner" never merges someone into Dev, and isn't kept.
+    assert not people["Anita"].relation
+    assert "Anita" not in (people["Dev"].aliases or [])
+    assert people["Dev's mom"].relation == "mother-in-law"  # the name itself says it
+    assert (stats[0].relations_cut, stats[0].dropped_relation, stats[0].entity_relations_cleared) == (1, 1, 1)
+
+
+@db_required
+def test_specifics_the_first_pass_missed_get_a_second_look(monkeypatch, couple):
+    from app.context_graph import service
+    from app.db.database import SessionLocal
+    from app.db.models import ContextFact, Message, Session
+
+    with SessionLocal() as db:
+        db.add(Message(id=uuid.uuid4(), session_id=couple["session"], sender_id=str(couple["priya"]),
+                       sender_name="Priya", sequence_number=8,
+                       content="the app he uses is called luckyreel and he owes $12,400 on two cards"))
+        db.commit()
+    first = {"entities": [], "links": [], "facts": [
+        _fact_item("f1", "Priya and Dev live in Austin.", "we live in austin", 6, kind="background")]}
+    second = {"entities": [], "links": [], "facts": [
+        _fact_item("f1", "Dev gambles on an app called LuckyReel and owes $12,400 across two cards.",
+                   "the app he uses is called luckyreel and he owes $12,400 on two cards", 8, kind="background"),
+        # Restated in the second pass: not another mention.
+        _fact_item("f2", "Priya and Dev live in Austin.", "we live in austin", 6, kind="background"),
+    ]}
+    calls = _scripted(monkeypatch, [first, second])
+    with SessionLocal() as db:
+        stats = asyncio.run(service.extract_session(db, db.get(Session, couple["session"]), final=True))
+        facts = {f.text: f for f in db.query(ContextFact).filter(ContextFact.owner_user_id == couple["priya"]).all()}
+
+    assert len(calls) == 2
+    asked = calls[1]["messages"][0]["content"]
+    assert '"luckyreel" (message 8)' in asked and '"$12,400" (message 8)' in asked
+    # Safety lines and logistics are never pointed at again.
+    assert "(message 4)" not in asked.split("STILL MISSING")[1] and "Elm" not in asked.split("STILL MISSING")[1]
+    assert "Dev gambles on an app called LuckyReel and owes $12,400 across two cards." in facts
+    assert facts["Priya and Dev live in Austin."].mention_count == 1
+    assert (stats[0].gleaned, stats[0].missing_specifics) == (2, 0)
+
+
+@db_required
+def test_a_relationship_they_state_replaces_a_guess_but_a_guess_never_replaces_one(monkeypatch, couple):
+    from app.context_graph import service
+    from app.db.database import SessionLocal
+    from app.db.models import ContextEntity, Message, Session
+
+    leo_id, tasha_id = uuid.uuid4(), uuid.uuid4()
+    with SessionLocal() as db:
+        for eid, name, relation in ((leo_id, "Leo", "friend"), (tasha_id, "Tasha", "friend")):
+            db.add(ContextEntity(id=eid, scope=S.SCOPE_USER, owner_user_id=couple["priya"], kind="person", name=name,
+                                 aliases=[], relation=relation, mention_count=1))
+        db.add(Message(id=uuid.uuid4(), session_id=couple["session"], sender_id=str(couple["priya"]),
+                       sender_name="Priya", sequence_number=8, content="my brother leo called and we argued about money"))
+        db.commit()
+
+    def handle(eid):
+        return "e:" + str(eid).replace("-", "")[:8]
+
+    payload = {"links": [], "entities": [
+        {"ref": "n1", "existing_id": handle(leo_id), "kind": "person", "name": "Leo", "relation": "brother",
+         "aliases": [], "description": ""},
+        {"ref": "n2", "existing_id": handle(tasha_id), "kind": "person", "name": "Tasha", "relation": "sister",
+         "aliases": [], "description": ""},
+    ], "facts": [
+        _fact_item("f1", "Priya's brother Leo called and they argued about money.",
+                   "my brother leo called and we argued about money", 8, entities=["n1"]),
+    ]}
+    _scripted(monkeypatch, [payload])
+    with SessionLocal() as db:
+        asyncio.run(service.extract_session(db, db.get(Session, couple["session"]), final=True))
+        assert db.get(ContextEntity, leo_id).relation == "brother"
+        assert db.get(ContextEntity, tasha_id).relation == "friend"
+
+
+@db_required
+def test_changed_amounts_keep_history_invented_sums_and_questions_are_dropped(monkeypatch, couple):
+    from app.context_graph import service
+    from app.db.database import SessionLocal
+    from app.db.models import ContextEntity, ContextFact, Message, Session
+
+    gus_id, debt_id = uuid.uuid4(), uuid.uuid4()
+    with SessionLocal() as db:
+        db.add(ContextEntity(id=gus_id, scope=S.SCOPE_USER, owner_user_id=couple["priya"], kind="person", name="Gus",
+                             aliases=[], relation=None, mention_count=1))
+        db.add(ContextFact(id=debt_id, scope=S.SCOPE_USER, owner_user_id=couple["priya"], kind="background",
+                           text="Priya owes $12,400 across two credit cards.", entity_ids=[], importance=4,
+                           confidence=0.9, visibility=S.PRIVATE, sensitivity="none", status=S.ACTIVE,
+                           mention_count=1, source_session_ids=[], evidence=[]))
+        for seq, text in ((8, "my sponsor gus says to call him first"), (9, "on tuesday i lost $300 in one night"),
+                          (10, "wait what was the name of that app again?")):
+            db.add(Message(id=uuid.uuid4(), session_id=couple["session"], sender_id=str(couple["priya"]),
+                           sender_name="Priya", sequence_number=seq, content=text))
+        db.commit()
+
+    debt = "f:" + str(debt_id).replace("-", "")[:8]
+    payload = {"entities": [], "links": [], "facts": [
+        # The model adds it up: nobody said $12,700, so it's dropped (and the $12,400 stays as it was).
+        _fact_item("f1", "Priya's debt has grown to $12,700 after losing $300.", "on tuesday i lost $300 in one night",
+                   9, op="update", target=debt, kind="background"),
+        _fact_item("f2", "Priya lost $300 in one night on Tuesday.", "on tuesday i lost $300 in one night", 9),
+        # An update that changes the amount becomes a supersede: the old amount is kept as history.
+        _fact_item("f3", "Priya owes $300 more than before across two credit cards.", "on tuesday i lost $300 in one night",
+                   9, op="update", target=debt, kind="background"),
+        _fact_item("f4", "Priya asked for the name of the app.", "wait what was the name of that app again", 10),
+    ]}
+    _scripted(monkeypatch, [payload])
+    with SessionLocal() as db:
+        stats = asyncio.run(service.extract_session(db, db.get(Session, couple["session"]), final=True))
+        old = db.get(ContextFact, debt_id)
+        texts = {f.text: f for f in db.query(ContextFact).filter(ContextFact.owner_user_id == couple["priya"]).all()}
+        gus = db.get(ContextEntity, gus_id)
+
+    assert old.text == "Priya owes $12,400 across two credit cards." and old.status == S.SUPERSEDED
+    assert texts["Priya owes $300 more than before across two credit cards."].status == S.ACTIVE
+    assert "Priya lost $300 in one night on Tuesday." in texts
+    assert not any("12,700" in t or "asked for" in t for t in texts)
+    assert gus.relation == "sponsor"
+    assert stats[0].dropped_number == 1 and stats[0].relations_learned == 1 and stats[0].superseded == 1

@@ -4,10 +4,15 @@ Turning part of a conversation into context-graph changes.
 The model proposes; code decides. A proposed fact is kept only if it quotes
 the person's own words from this part of the conversation (no quote, no
 fact), never carries safety logistics, never adds a label the person didn't
-use, and is only shareable when the person explicitly asked, in words this
-code can find, for it to be brought up with their partner. Sensitivity can
-only go up. Ids the model invents are ignored. The read-through marker (an
-episode row) only advances after a successful merge.
+use, never states a relationship nobody stated (grounding.py), and is only
+shareable when the person explicitly asked, in words this code can find, for
+it to be brought up with their partner. Sensitivity can only go up. Ids the
+model invents are ignored.
+
+Code also checks coverage: amounts, dates and named things the person said
+that no fact holds get one more, focused pass (GraphRAG's "gleaning", aimed
+by code instead of asked blindly). The read-through marker (an episode row)
+only advances after a successful merge.
 """
 
 from __future__ import annotations
@@ -22,6 +27,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from sqlalchemy.orm import Session as DBSession
 
+from app.context_graph import grounding
 from app.context_graph import schema as S
 from app.context_graph import store
 from app.context_graph.retrieve import candidates_for_extraction, tokens
@@ -99,6 +105,14 @@ class Stats:
     dropped_logistics: int = 0
     dropped_label: int = 0
     dropped_forgotten: int = 0
+    dropped_relation: int = 0
+    dropped_meta: int = 0
+    relations_cut: int = 0
+    entity_relations_cleared: int = 0
+    dropped_number: int = 0
+    relations_learned: int = 0
+    gleaned: int = 0
+    missing_specifics: int = 0
     shareable: int = 0
     protected: int = 0
     entities_new: int = 0
@@ -203,8 +217,10 @@ class _Merger:
     """Applies a validated extraction to one graph (one scope)."""
 
     def __init__(self, db: DBSession, *, scope: str, owner_id: Optional[uuid.UUID], group_id: Optional[uuid.UUID],
-                 session_id: uuid.UUID, graph: store.Graph, ent_handles: Dict[str, str], fact_handles: Dict[str, str]):
+                 session_id: uuid.UUID, graph: store.Graph, ent_handles: Dict[str, str], fact_handles: Dict[str, str],
+                 said: Sequence[str] = ()):
         self.db, self.scope, self.owner_id, self.group_id = db, scope, owner_id, group_id
+        self.said = list(said)
         self.session_id = session_id
         self.graph = graph
         self.ent_handles, self.fact_handles = ent_handles, fact_handles
@@ -212,6 +228,7 @@ class _Merger:
         self.ref_to_fact: Dict[str, str] = {}
         self.stats = Stats()
         self.now = datetime.utcnow()
+        self.seen: set = set()  # facts added or confirmed in this chunk
 
     # -- entities -----------------------------------------------------------
 
@@ -244,6 +261,43 @@ class _Merger:
                 self.db.flush()
             self.graph.entities[str(existing.id)] = store._entity(existing)
 
+    def _grounded_relation(self, name: str, aliases: List[str], relation: str, *, count: bool = True) -> Tuple[str, bool]:
+        """
+        A relationship only when it was said ("my wife lena") or is in the name
+        ("his mom"). Also says whether it was said in this part, which lets it
+        replace an older or guessed one.
+        """
+        families = grounding.families_in(relation)
+        if not families:
+            return relation, False
+        labels = [label for label in [name] + aliases if label]
+        for family in families:
+            if any(grounding.relation_supported(family, label, "", self.said, []) for label in labels):
+                return relation, True
+        named = grounding.families_in(" ".join(labels))
+        if any(grounding.supports(named, family) for family in families):
+            return relation, False
+        if count:
+            self.stats.entity_relations_cleared += 1
+        return "", False
+
+    def learn_stated_relations(self) -> None:
+        """Relationships the person stated outright ("my sponsor gus", "our twins ava and max")."""
+        stated = grounding.stated_relations(self.said)
+        if not stated or self.scope != S.SCOPE_USER:
+            return
+        rows = [r for r in self._entity_rows() if r.kind in ("person", "pet") and r.role not in ("self", "partner")]
+        for name, relation in stated:
+            for row in rows:
+                labels = [normalize(label) for label in [row.name] + list(row.aliases or []) if label]
+                if not any(label == name or label.split()[0] == name for label in labels if label):
+                    continue
+                if row.relation and grounding.families_in(row.relation) & grounding.families_in(relation):
+                    continue
+                row.relation = relation
+                self.stats.relations_learned += 1
+                self.graph.entities[str(row.id)] = store._entity(row)
+
     def resolve_entities(self, proposed: List[Dict[str, Any]]) -> None:
         rows = {str(r.id): r for r in self._entity_rows()}
         for item in proposed:
@@ -257,6 +311,13 @@ class _Merger:
                 continue
             row = rows.get(self.ent_handles.get(str(item.get("existing_id") or "").strip(), ""))
             if row is None:
+                row = self._match_entity(rows.values(), name, aliases, "", kind)
+            said_now = False
+            if kind in ("person", "pet") and relation:
+                # Checked before matching by relation, so a guessed "wife" can't merge Ava into Lena.
+                relation, said_now = self._grounded_relation(
+                    name, aliases, relation, count=row is None or not row.relation)
+            if row is None and relation:
                 row = self._match_entity(rows.values(), name, aliases, relation, kind)
             if row is None:
                 row = ContextEntity(
@@ -283,7 +344,10 @@ class _Merger:
                     if alias and normalize(alias) not in {normalize(a) for a in merged} and normalize(alias) != normalize(row.name):
                         merged.append(alias)
                 row.aliases = merged[:10]
-                if relation and not row.relation:
+                # What they say now ("my brother leo") replaces an older or guessed relation.
+                if relation and row.role not in ("self", "partner") and (
+                    not row.relation or (said_now and normalize(row.relation) != normalize(relation))
+                ):
                     row.relation = relation
                 if description and not row.description:
                     row.description = description
@@ -337,13 +401,16 @@ class _Merger:
 
     def _touch(self, row: ContextFact, line: ChunkLine, quote: str, sensitivity: str, importance: int,
                entity_ids: List[str]) -> None:
-        row.mention_count = (row.mention_count or 1) + 1
-        row.last_confirmed_at = self.now
+        if str(row.id) not in self.seen:
+            # Once per chunk: a second pass restating it isn't another mention.
+            self.seen.add(str(row.id))
+            row.mention_count = (row.mention_count or 1) + 1
+            row.last_confirmed_at = self.now
+            row.evidence = (list(row.evidence or []) + [self._evidence(line, quote)])[-MAX_EVIDENCE:]
         sources = [str(s) for s in (row.source_session_ids or [])]
         if str(self.session_id) not in sources:
             sources.append(str(self.session_id))
         row.source_session_ids = sources
-        row.evidence = (list(row.evidence or []) + [self._evidence(line, quote)])[-MAX_EVIDENCE:]
         row.sensitivity = _higher(row.sensitivity or "none", sensitivity)
         if row.sensitivity == "safety" and row.scope == S.SCOPE_USER:
             row.visibility = S.PROTECTED
@@ -368,9 +435,11 @@ class _Merger:
             sensitivity=sensitivity, status=S.ACTIVE, valid_from=valid_from, mention_count=1,
             last_confirmed_at=self.now, source_session_ids=[str(self.session_id)],
             evidence=[self._evidence(line, quote)], share_label=share_label, consent=consent,
+            created_at=self.now, updated_at=self.now,
         )
         self.db.add(row)
         self.db.flush()
+        self.seen.add(str(row.id))
         self.graph.facts[str(row.id)] = store._fact(row)
         return row
 
@@ -405,83 +474,25 @@ def _visibility_for_private(item: Dict[str, Any], sensitivity: str, kind: str, l
     return S.PRIVATE, None, None
 
 
-async def extract_chunk(
-    db: DBSession,
-    *,
-    scope: str,
-    session_id: Any,
-    lines: Sequence[ChunkLine],
-    owner_id: Any = None,
-    owner_name: str = "",
-    partner_name: str = "",
-    group_id: Any = None,
-    partners: Optional[List[Tuple[str, str]]] = None,  # couple: [(user_id, name), (user_id, name)]
-    forget_terms: Sequence[str] = (),
-) -> Optional[Stats]:
-    """Extract one chunk into one graph and record the episode. None if the model failed."""
-    if not lines:
-        return Stats()
-    couple = scope == S.SCOPE_COUPLE
-    owner_uuid = store._uuid(owner_id) if not couple else None
-    group_uuid = store._uuid(group_id) if couple else None
-    graph = store.load_scope(db, scope, owner_id=owner_uuid, group_id=group_uuid)
+@dataclass
+class _ChunkContext:
+    lines: Sequence[ChunkLine]
+    allowed: set
+    couple: bool
+    about_ids: Dict[str, str]
+    forget: List[str]
+    owner_uuid: Optional[uuid.UUID]
+    partner_name: str
+    owner_name: str
+    agenda_handles: Dict[str, str]
 
-    chunk_text = " ".join(l.text for l in lines if not l.is_guide)
-    candidates = candidates_for_extraction(graph, chunk_text)
-    ent_handles = _short_ids(list(graph.entities), "e")
-    fact_handles = _short_ids([f.id for f in candidates], "f")
-    agenda_handles: Dict[str, str] = {}
-    agenda_text = ""
-    if couple:
-        agenda_graph = store.load_for_joint(db, group_uuid, [p for p, _ in (partners or [])])
-        agenda_handles = _short_ids([a.id for a in agenda_graph.agenda], "a")
-        names = {p: n for p, n in (partners or [])}
-        back = {v: k for k, v in agenda_handles.items()}
-        if agenda_graph.agenda:
-            agenda_text = "\nAGENDA (topics a partner asked to bring up):\n" + "\n".join(
-                f"{back[a.id]} | {names.get(a.owner_user_id, 'a partner')}: \"{a.label}\"" for a in agenda_graph.agenda
-            )
 
-    today = datetime.utcnow().strftime("%Y-%m-%d (%A)")
-    if couple:
-        names = [n for _, n in (partners or [])] + ["", ""]
-        system = S.joint_extraction_prompt(names[0], names[1], today)
-    else:
-        system = S.private_extraction_prompt(owner_name, partner_name, today)
-    user_content = (
-        _render_known(graph, candidates, ent_handles, fact_handles)
-        + agenda_text
-        + "\n\nCONVERSATION (the new part; message numbers in brackets):\n"
-        + _render_chunk(lines)
-    )
-    try:
-        payload, _ = await complete_json(
-            purpose="context_graph_extract",
-            system=system,
-            messages=[{"role": "user", "content": user_content}],
-            schema=S.extraction_schema(couple),
-            model=settings.utility_model,
-            max_tokens=4000,
-            effort="low",
-            # Background work: under load the self-hosted model can queue it for minutes.
-            timeout=300.0,
-        )
-    except LLMError as exc:
-        logger.warning("context_graph_extract_failed scope=%s error=%s", scope, type(exc).__name__)
-        return None
-
-    merger = _Merger(db, scope=scope, owner_id=owner_uuid, group_id=group_uuid, session_id=store._uuid(session_id),
-                     graph=graph, ent_handles=ent_handles, fact_handles=fact_handles)
-    if couple:
-        merger.ensure_core([("partner", name, "partner") for _, name in (partners or [])])
-        allowed = {str(p) for p, _ in (partners or [])}
-        about_ids = {normalize(n): p for p, n in (partners or [])}
-    else:
-        merger.ensure_core([("self", owner_name, "self"), ("partner", partner_name, "partner")])
-        allowed = {str(owner_uuid)}
-        about_ids = {}
+def _apply(merger: "_Merger", payload: Dict[str, Any], ctx: _ChunkContext) -> None:
+    """Validate one extraction answer and merge what survives."""
+    lines, allowed, couple, about_ids, forget = ctx.lines, ctx.allowed, ctx.couple, ctx.about_ids, ctx.forget
+    owner_uuid, partner_name, owner_name = ctx.owner_uuid, ctx.partner_name, ctx.owner_name
+    db = merger.db
     merger.resolve_entities(payload.get("entities") or [])
-    forget = [t.lower() for t in forget_terms if t]
 
     for item in payload.get("facts") or []:
         op = item.get("op") if item.get("op") in S.OPS else "add"
@@ -489,8 +500,8 @@ async def extract_chunk(
         if kind == "agreement" and not couple:
             kind = "commitment"
         text = re.sub(r"\s+", " ", str(item.get("text") or "")).strip()[:600]
-        quote = str(item.get("evidence_quote") or "").strip()
-        target = fact_handles.get(str(item.get("target_id") or "").strip())
+        quote = grounding.clean_quote(str(item.get("evidence_quote") or ""))
+        target = merger.fact_handles.get(str(item.get("target_id") or "").strip())
         ref = str(item.get("ref") or "").strip()
 
         if op == "retract":
@@ -507,6 +518,12 @@ async def extract_chunk(
         if line is None:
             merger.stats.dropped_unsupported += 1
             continue
+        if owner_name and line.text.rstrip().endswith("?") and re.match(
+            rf"{re.escape(owner_name)} asked (?:for|about|what|when|how|whether|if|again)\b", text, re.I
+        ):
+            # "Noah asked for the name of the app": a question to the guide, not a fact about Noah.
+            merger.stats.dropped_meta += 1
+            continue
         if _LOGISTICS.search(text) or _LOGISTICS.search(quote):
             merger.stats.dropped_logistics += 1
             continue
@@ -516,6 +533,21 @@ async def extract_chunk(
         label = _LABELS.search(text)
         if label and not re.search(rf"\b{re.escape(label.group(0).lower()[:6])}", normalize(line.text)):
             merger.stats.dropped_label += 1
+            continue
+        text = grounding.strip_meta(text)
+        if not text:
+            merger.stats.dropped_meta += 1
+            continue
+        text, cut = grounding.check_relations(text, merger.said, merger.graph.entities.values(),
+                                              owner_name if not couple else "")
+        if not text:
+            merger.stats.dropped_relation += 1
+            continue
+        merger.stats.relations_cut += cut
+        # Amounts must have been said ("$12,700" when they said "$12,400" and "lost $300" is arithmetic).
+        sources = merger.said + [line.text] + [f.text for f in merger.graph.active_facts()]
+        if grounding.unsupported_amounts(text, sources):
+            merger.stats.dropped_number += 1
             continue
 
         sensitivity = item.get("sensitivity") if item.get("sensitivity") in S.SENSITIVITIES else "none"
@@ -539,6 +571,11 @@ async def extract_chunk(
         row = merger._fact_row(target) if target else None
         if op in ("confirm", "update", "supersede") and row is None:
             op = "add"
+        if op == "update" and (
+            grounding.claimed_amounts(row.text) - grounding.claimed_amounts(text)
+            or (row.valid_from and valid_from and row.valid_from.date() != valid_from.date())
+        ):
+            op = "supersede"  # a changed amount or date keeps its history ("until Tuesday: $12,400")
         if op == "add":
             dup = merger._duplicate_of(text, kind)
             if dup is not None:
@@ -585,15 +622,17 @@ async def extract_chunk(
         if ref:
             merger.ref_to_fact[ref] = str(new.id)
 
+    merger.learn_stated_relations()
+
     for item in payload.get("links") or []:
-        a = merger.ref_to_fact.get(str(item.get("from") or "")) or fact_handles.get(str(item.get("from") or ""))
-        b = merger.ref_to_fact.get(str(item.get("to") or "")) or fact_handles.get(str(item.get("to") or ""))
+        a = merger.ref_to_fact.get(str(item.get("from") or "")) or merger.fact_handles.get(str(item.get("from") or ""))
+        b = merger.ref_to_fact.get(str(item.get("to") or "")) or merger.fact_handles.get(str(item.get("to") or ""))
         if a and b:
             merger.link(a, b, item.get("relation"))
 
     if couple:
         for handle in payload.get("raised_agenda") or []:
-            fact_id = agenda_handles.get(str(handle).strip())
+            fact_id = ctx.agenda_handles.get(str(handle).strip())
             if not fact_id:
                 continue
             row = db.query(ContextFact).filter(
@@ -602,6 +641,115 @@ async def extract_chunk(
             if row is not None and str(row.owner_user_id) in allowed and row.raised_at is None:
                 row.raised_at = merger.now
                 merger.stats.raised += 1
+
+
+async def extract_chunk(
+    db: DBSession,
+    *,
+    scope: str,
+    session_id: Any,
+    lines: Sequence[ChunkLine],
+    owner_id: Any = None,
+    owner_name: str = "",
+    partner_name: str = "",
+    group_id: Any = None,
+    partners: Optional[List[Tuple[str, str]]] = None,  # couple: [(user_id, name), (user_id, name)]
+    forget_terms: Sequence[str] = (),
+) -> Optional[Stats]:
+    """Extract one chunk into one graph and record the episode. None if the model failed."""
+    if not lines:
+        return Stats()
+    couple = scope == S.SCOPE_COUPLE
+    owner_uuid = store._uuid(owner_id) if not couple else None
+    group_uuid = store._uuid(group_id) if couple else None
+    graph = store.load_scope(db, scope, owner_id=owner_uuid, group_id=group_uuid)
+
+    chunk_text = " ".join(l.text for l in lines if not l.is_guide)
+    candidates = candidates_for_extraction(graph, chunk_text)
+    ent_handles = _short_ids(list(graph.entities), "e")
+    fact_handles = _short_ids([f.id for f in candidates], "f")
+    agenda_handles: Dict[str, str] = {}
+    agenda_text = ""
+    if couple:
+        agenda_graph = store.load_for_joint(db, group_uuid, [p for p, _ in (partners or [])])
+        agenda_handles = _short_ids([a.id for a in agenda_graph.agenda], "a")
+        names = {p: n for p, n in (partners or [])}
+        back = {v: k for k, v in agenda_handles.items()}
+        if agenda_graph.agenda:
+            agenda_text = "\nAGENDA (topics a partner asked to bring up):\n" + "\n".join(
+                f"{back[a.id]} | {names.get(a.owner_user_id, 'a partner')}: \"{a.label}\"" for a in agenda_graph.agenda
+            )
+
+    today = datetime.utcnow().strftime("%Y-%m-%d (%A)")
+    if couple:
+        names = [n for _, n in (partners or [])] + ["", ""]
+        system = S.joint_extraction_prompt(names[0], names[1], today)
+    else:
+        system = S.private_extraction_prompt(owner_name, partner_name, today)
+    schema = S.extraction_schema(couple)
+
+    async def ask(known: str, extra: str = "") -> Optional[Dict[str, Any]]:
+        content = known + agenda_text + "\n\nCONVERSATION (the new part; message numbers in brackets):\n" + _render_chunk(lines) + extra
+        try:
+            payload, _ = await complete_json(
+                purpose="context_graph_extract",
+                system=system,
+                messages=[{"role": "user", "content": content}],
+                schema=schema,
+                model=settings.utility_model,
+                max_tokens=4000,
+                effort="low",
+                # Background work: under load the self-hosted model can queue it for minutes.
+                timeout=300.0,
+            )
+        except LLMError as exc:
+            logger.warning("context_graph_extract_failed scope=%s error=%s", scope, type(exc).__name__)
+            return None
+        return payload
+
+    payload = await ask(_render_known(graph, candidates, ent_handles, fact_handles))
+    if payload is None:
+        return None
+
+    allowed = {str(p) for p, _ in (partners or [])} if couple else {str(owner_uuid)}
+    merger = _Merger(db, scope=scope, owner_id=owner_uuid, group_id=group_uuid, session_id=store._uuid(session_id),
+                     graph=graph, ent_handles=ent_handles, fact_handles=fact_handles,
+                     said=grounding.said_by(lines, allowed))
+    if couple:
+        merger.ensure_core([("partner", name, "partner") for _, name in (partners or [])])
+        about_ids = {normalize(n): p for p, n in (partners or [])}
+    else:
+        merger.ensure_core([("self", owner_name, "self"), ("partner", partner_name, "partner")])
+        about_ids = {}
+    forget = [t.lower() for t in forget_terms if t]
+    context = _ChunkContext(lines=lines, allowed=allowed, couple=couple, about_ids=about_ids, forget=forget,
+                            owner_uuid=owner_uuid, partner_name=partner_name, owner_name=owner_name,
+                            agenda_handles=agenda_handles)
+    _apply(merger, payload, context)
+
+    # Gleaning (GraphRAG's second look, aimed by code): amounts, dates and named
+    # things the person said that no fact holds yet get one more, focused pass.
+    said = [(l.seq, l.text) for l in lines if not l.is_guide and l.speaker_id in allowed
+            and not _SAFETY.search(l.text) and not _LOGISTICS.search(l.text)
+            and not any(re.search(rf"\b{re.escape(t)}\b", l.text.lower()) for t in forget)]
+    missing = grounding.missing_specifics(said, graph.active_facts(), graph.entities.values())
+    if missing:
+        candidates = candidates_for_extraction(graph, chunk_text)
+        merger.ent_handles = _short_ids(list(graph.entities), "e")
+        merger.fact_handles = _short_ids([f.id for f in candidates], "f")
+        merger.ref_to_entity, merger.ref_to_fact = {}, {}
+        before = merger.stats.added + merger.stats.updated + merger.stats.confirmed
+        note = (
+            "\n\nSTILL MISSING: these specifics from this part of the conversation are not in any fact yet:\n"
+            + "\n".join(f'- "{m.label}" (message {m.seq})' for m in missing[:8])
+            + "\nFor each one worth remembering, add a fact or update the fact it belongs to, quoting the person's "
+            "words as before. Skip anything the rules say never to record. Return only these changes."
+        )
+        payload = await ask(_render_known(graph, candidates, merger.ent_handles, merger.fact_handles), note)
+        if payload is not None:
+            _apply(merger, payload, context)
+        merger.stats.gleaned = merger.stats.added + merger.stats.updated + merger.stats.confirmed - before
+        merger.stats.missing_specifics = len(grounding.missing_specifics(said, graph.active_facts(), graph.entities.values()))
 
     db.add(ContextEpisode(
         id=uuid.uuid4(), scope=scope, owner_user_id=owner_uuid, group_id=group_uuid,

@@ -283,10 +283,21 @@ def select_private(
     def days_until(f: GFact) -> Optional[float]:
         return (f.valid_from - now).total_seconds() / 86400 if f.valid_from else None
 
+    def coming(f: GFact) -> bool:
+        days = days_until(f)
+        if days is None or not -7 <= days <= 14:
+            return False
+        if days > 0:
+            return True  # anything dated ahead: the talk on Saturday, Lena's birthday
+        # Today or the past week: a moment from an earlier conversation, not what's
+        # happening in this one (that's already in front of the guide).
+        return f.kind in ("event", "commitment", "goal", "concern") and not (
+            session_id and session_id in f.source_session_ids
+        )
+
     sel.upcoming = sorted(
-        [f for f in active if f.kind in ("event", "commitment", "goal", "concern")
-         and days_until(f) is not None and -7 <= days_until(f) <= 14],
-        key=lambda f: abs(days_until(f)),
+        [f for f in active if coming(f)],
+        key=lambda f: (days_until(f) < 0, abs(days_until(f))),  # soonest ahead first, then the most recent
     )[:4]
     pinned: List[GFact] = []
     for kinds, limit in ((("safety",), 3), (("boundary",), 3), (("goal", "commitment"), 5)):

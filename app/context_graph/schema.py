@@ -135,9 +135,10 @@ _SHARED_RULES = """Updating what's already known (EXISTING facts are listed with
 - op "retract": they said a known fact is wrong ("I never said that", "that's not right") (target_id).
 
 Every fact:
-- kind: "background" for ongoing facts about their life (job, where they live, routines, history); "event" only for something that happened at a particular time.
+- kind: "feeling" for how they feel, "concern" for a worry, "pattern" for something that keeps happening, "goal" for what they want to change or reach, "commitment" for what they said they'll do, "background" for ongoing facts about their life (job, where they live, family, routines, history), "event" only for something that happened at a particular time.
 - text: one self-contained sentence in the third person that names who it is about and keeps the specifics (names, dates, amounts, their words in quotes). "Priya felt unseen when Dev kept eating while his mother said 'Priya is too busy for us again' at Sunday dinner" — not "Priya has family issues".
 - entities: refs or ids of the people, pets, places and topics it involves.
+- people: say how someone is related to the person only if the person said it (here, or in EXISTING ENTITIES). If a name comes up before they've said who it is, use the name alone ("Ava asked Noah to read her a bedtime story") and update the fact once they say. Never write what isn't known yet ("not yet clarified", "unclear who").
 - evidence_quote: copy, word for word, the part of the person's own message that supports it (5 to 30 words), and its message number in evidence_seq. Never quote Thirdwheel. No quote, no fact.
 - valid_from: when it happened or became true, as YYYY-MM-DD (resolve "last Sunday" or "in October" against today's date), or "" if not known.
 - importance 1-5: 5 = central (the partner, why they're here, a core goal, safety), 3 = useful context, 1 = passing detail. confidence 0-1: how clearly they said it.
@@ -145,11 +146,11 @@ Every fact:
 
 Facts about other people are the person's account, in their terms ("Priya says Dev never backs her up"), never a verdict on someone. Never add a label (toxic, narcissist, abusive, manipulative, crazy) the person didn't use themselves.
 
-Never record: safety logistics (where someone is staying or going, shelters, plans to leave, addresses, phone numbers, code words); anything they asked you not to remember or to forget; the guide's own suggestions unless the person took them up ("I'll try that" is a commitment); small talk.
+Never record: safety logistics (where someone is staying or going, shelters, plans to leave, addresses, phone numbers, code words); anything they asked you not to remember or to forget; the guide's own suggestions unless the person took them up ("I'll try that" is a commitment); questions they ask you, or anything about you or this conversation itself; numbers they didn't say (never add up or work out amounts); small talk.
 
 Links: connect facts that belong together, using refs (f1, f2...) or existing ids: an event that is an example_of a pattern, a feeling triggered_by an event, a commitment for_goal a goal, a fact that contradicts another.
 
-Entities: each person, pet, place or recurring topic that facts involve. Reuse an EXISTING entity (existing_id) when it is the same one, even if named differently ("my husband" = Dev); otherwise give a new ref (n1, n2...). relation: how they relate to the person whose graph this is ("husband", "mother-in-law", "best friend"), or "" for places and topics.
+Entities: each person, pet, place or recurring topic that facts involve. Reuse an EXISTING entity (existing_id) when it is the same one, even if named differently ("my husband" = Dev); otherwise give a new ref (n1, n2...). relation: how they relate to the person whose graph this is, as they said it ("husband", "mother-in-law", "best friend"), or "" if they haven't said and for places and topics.
 
 Be thorough: capture everything durable from this part of the conversation, but nothing that wasn't said. Keep each fact to one sentence and the whole answer compact."""
 
