@@ -163,6 +163,12 @@ async def replay(args) -> None:
                     since = 0
                     print(f"  extracted through message {seq} ({time.time() - started:.0f}s)", flush=True)
             await service.extract_session(db, session, final=True)
+            if args.tidy:
+                # As at the end of a real session (summaries._update_context_graph).
+                from app.context_graph.consolidate import consolidate_session
+
+                tidied = await consolidate_session(db, user.id, session.id)
+                print(f"  tidied: {tidied}", flush=True)
             session.status = "completed"
             db.commit()
             print(f"  session done ({time.time() - started:.0f}s)", flush=True)
@@ -196,6 +202,7 @@ def main() -> None:
     r.add_argument("--script")
     r.add_argument("--sessions", default="0", help="script sessions to replay in order, e.g. 0,1")
     r.add_argument("--with-probes", action="store_true")
+    r.add_argument("--tidy", action="store_true", help="consolidate after each session, as production does")
     s = sub.add_parser("score")
     s.add_argument("--persona", required=True)
     s.add_argument("--db", required=True)
