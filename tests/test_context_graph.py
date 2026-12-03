@@ -254,19 +254,24 @@ def couple():
     Base.metadata.drop_all(bind=engine)
 
 
-def _scripted(monkeypatch, payloads):
-    from app.context_graph import extract
+def _scripted(monkeypatch, payloads, pick=None):
+    """Scripted model: extraction answers in order; `pick(listing)` chooses notes to forget."""
+    from app.context_graph import extract, forget
     from app.llm import LLMResult
 
     calls = []
 
     async def fake(**kwargs):
         calls.append(kwargs)
-        payload = payloads.pop(0) if payloads else {"entities": [], "facts": [], "links": []}
+        if kwargs.get("purpose") == "context_graph_forget":
+            payload = {"forget": pick(kwargs["messages"][0]["content"]) if pick else []}
+        else:
+            payload = payloads.pop(0) if payloads else {"entities": [], "facts": [], "links": []}
         return payload, LLMResult(text="{}", model="fake", purpose=kwargs.get("purpose", ""), latency_ms=1,
                                   stop_reason="end_turn")
 
     monkeypatch.setattr(extract, "complete_json", fake)
+    monkeypatch.setattr(forget, "complete_json", fake)
     return calls
 
 
@@ -780,3 +785,58 @@ def test_a_forget_request_clears_older_recaps_notes_and_profile_too(monkeypatch,
     assert "We talked about dinners." in summary.data["summary"] and "Dinners drain you" in summary.data["takeaways"]
     assert "Dinners are the main stressor." in summary.internal["therapist_note"]
     assert profile.data["goals"] == ["Talk to Dev"]
+
+
+@db_required
+def test_forgetting_a_topic_removes_it_however_it_was_worded(monkeypatch, couple):
+    # Live testing: removing every sentence that said "Denver" left "the job application",
+    # "the role" and a "career opportunity" goal, and the guide brought the job back up.
+    import re as _re
+
+    from app.context_graph import forget, service
+    from app.db.database import SessionLocal
+    from app.db.models import ContextEpisode, ContextFact, Message, Session, SessionSummary, UserProfile
+
+    with SessionLocal() as db:
+        earlier = Session(id=uuid.uuid4(), group_id=couple["group"], type="private", status="completed",
+                          created_by=couple["priya"], participants=[couple["priya"]])
+        db.add(earlier)
+        db.commit()
+        earlier_id = earlier.id
+        db.add(SessionSummary(session_id=earlier_id, scope="private", group_id=couple["group"], user_id=couple["priya"],
+                              data={"summary": "Walking Biscuit calms you. You're unsure whether you even want to take the role.",
+                                    "takeaways": ["Carrying the secret feels heavier than the move", "Biscuit walks help"]},
+                              internal={"therapist_note": "Client carrying guilt over hidden job search. No safety flags."}))
+        db.add(UserProfile(user_id=couple["priya"], data={
+            "goals": ["Reduce conflict over chores", "Navigate career opportunity vs relationship"],
+            "people": [{"name": "Meera", "relation": "Sister", "note": "Told her to mention the interview to Dev."}]}))
+        for text in ("Priya feels guilty about keeping the job application secret from Dev.",
+                     "Priya walks Biscuit after hard dinners."):
+            db.add(ContextFact(id=uuid.uuid4(), scope=S.SCOPE_USER, owner_user_id=couple["priya"], kind="feeling",
+                               text=text, entity_ids=[], visibility=S.PRIVATE, status=S.ACTIVE, source_session_ids=[],
+                               evidence=[]))
+        db.add(Message(id=uuid.uuid4(), session_id=couple["session"], sender_id=str(couple["priya"]), sender_name="Priya",
+                       sequence_number=8, content="can you not remember the stuff about the denver job? i withdrew it"))
+        db.commit()
+
+    def pick(listing):  # stands in for the model: notes about the job, however worded
+        about = _re.compile(r"job|role|interview|career|secret|the move", _re.I)
+        return [int(n) for n, text in _re.findall(r"^(\d+)\. (.*)$", listing, _re.M) if about.search(text)]
+
+    calls = _scripted(monkeypatch, [], pick=pick)
+    with SessionLocal() as db:
+        session = db.get(Session, couple["session"])
+        asyncio.run(service.extract_session(db, session, final=True))
+        asyncio.run(service.extract_session(db, session, final=True))  # handled once
+        facts = [f.text for f in db.query(ContextFact).filter(ContextFact.owner_user_id == couple["priya"]).all()]
+        summary = db.query(SessionSummary).filter(SessionSummary.session_id == earlier_id).one()
+        profile = db.query(UserProfile).filter(UserProfile.user_id == couple["priya"]).one().data
+        episodes = db.query(ContextEpisode).filter(ContextEpisode.scope == forget.SCOPE_FORGET).count()
+
+    assert facts == ["Priya walks Biscuit after hard dinners."]
+    assert summary.data["summary"] == "Walking Biscuit calms you." and summary.data["takeaways"] == ["Biscuit walks help"]
+    assert summary.internal["therapist_note"] == "No safety flags."
+    assert profile["goals"] == ["Reduce conflict over chores"]
+    assert profile["people"] == [{"name": "Meera", "relation": "Sister", "note": ""}]
+    assert episodes == 1
+    assert sum(c.get("purpose") == "context_graph_forget" for c in calls) == 1

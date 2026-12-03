@@ -280,7 +280,7 @@ def erase_user_graph(db: DBSession, user_id: Any) -> Dict[str, int]:
         ContextEntity.scope == S.SCOPE_USER, ContextEntity.owner_user_id == owner
     ).delete(synchronize_session=False)
     episodes = db.query(ContextEpisode).filter(
-        ContextEpisode.scope == S.SCOPE_USER, ContextEpisode.owner_user_id == owner
+        ContextEpisode.owner_user_id == owner, ContextEpisode.scope != S.SCOPE_COUPLE
     ).delete(synchronize_session=False)
     return {"facts": facts, "entities": entities, "episodes": episodes}
 

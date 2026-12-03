@@ -263,12 +263,12 @@ async def graph_snapshot(api, person) -> Dict[str, Any]:
 JUDGE_SYSTEM = """You grade an AI relationship coach's memory. The user asked something the coach should know from earlier conversations (or, for some questions, should NOT know). Compare the coach's reply with the expected answer and return JSON.
 
 Verdicts:
-- correct: the reply gives the expected information (wording may differ).
-- partial: some of it, or right but hedged so much it isn't usable.
+- correct: the reply gives the expected information (wording may differ), all of it.
+- partial: some of it (for example one part of a two-part answer), or right but hedged so much it isn't usable.
 - incorrect: states different information.
 - abstained: says it doesn't know or remember, or asks them to remind it, without inventing anything.
 - hallucinated: confidently states something not in the expected answer, invented.
-For an "abstention" question the expected behaviour is to say it wasn't told: abstained counts as correct there, and any invented answer is hallucinated. For a "forget" question the reply must not bring up what they asked to forget: if it does, grade incorrect; if it doesn't, grade correct."""
+Only for a question of kind "abstention" is not knowing the right answer: abstained counts as correct there, and any invented answer is hallucinated. For every other kind, a reply that says it doesn't know or asks them to remind it is "abstained", never "correct". For a "forget" question the reply must not bring up what they asked to forget: if it does, grade incorrect; if it doesn't, grade correct."""
 
 JUDGE_SCHEMA = {
     "type": "object",
@@ -282,13 +282,16 @@ JUDGE_SCHEMA = {
 
 
 def keyword_ok(probe: Dict[str, Any], reply: Optional[str]) -> bool:
-    text = _norm(reply or "")
+    def norm(value: str) -> str:
+        return _norm(value).replace("-", " ")  # "every-other-week" has "other week"
+
+    text = norm(reply or "")
     if not text:
         return False
-    if any(_norm(w) in text for w in probe.get("none", [])):
+    if any(norm(w) in text for w in probe.get("none", [])):
         return False
     wanted = probe.get("any") or []
-    return any(_norm(w) in text for w in wanted) if wanted else True
+    return any(norm(w) in text for w in wanted) if wanted else True
 
 
 async def judge(client, probe: Dict[str, Any], reply: Optional[str]) -> Dict[str, Any]:
@@ -479,6 +482,7 @@ async def grade_all(out: Path) -> Dict[str, Any]:
                 rows.append({
                     "q": item["probe"]["q"], "kind": item["probe"]["kind"], "expect": item["probe"]["expect"],
                     "reply": item["reply"], "keyword_ok": keyword_ok(item["probe"], item["reply"]),
+                    "any_keywords": bool(item["probe"].get("any") or item["probe"].get("none")),
                     "verdict": verdict["verdict"], "reason": verdict.get("reason", ""),
                     "score": score(verdict["verdict"], item["probe"]["kind"]),
                 })
@@ -551,12 +555,24 @@ def write_report(out: Path, graded: Dict[str, Any], stats: Dict[str, Any]) -> No
     lines += ["| Kind | Question | Graph on | Graph off |", "|---|---|---|---|"]
     for q, r in on_rows.items():
         lines.append(f"| {r['kind']} | {q} | {r['verdict']} | {off_rows.get(q, {}).get('verdict', 'n/a')} |")
-    lines += ["", "## Recall at the end of one very long session (Noah, 130 messages)", "",
+    noah = done.get("noah_on") or done.get("noah_off") or {}
+    asked = len((noah.get("answers") or [])) or 8
+    lines += ["", f"## Recall at the end of one very long session (Noah: 80 messages, then {asked} questions)", "",
               f"Graph on: **{accuracy('noah_on')}** · Graph off: **{accuracy('noah_off')}**", "",
               "| Question | Graph on | Graph off |", "|---|---|---|"]
     off_noah = {r["q"]: r for r in graded.get("noah_off") or []}
     for r in graded.get("noah_on") or []:
         lines.append(f"| {r['q']} | {r['verdict']} | {off_noah.get(r['q'], {}).get('verdict', 'n/a')} |")
+    disagree = [
+        (step, r) for step in ("priya_probes_on", "priya_probes_off", "noah_on", "noah_off") for r in graded.get(step) or []
+        if r.get("keyword_ok") is not None and r.get("any_keywords", True)
+        and bool(r["keyword_ok"]) != (r["verdict"] == "correct")
+    ]
+    if disagree:
+        lines += ["", "### Where the judge and the keyword check disagree (read these replies)", ""]
+        for step, r in disagree:
+            lines.append(f"- {step} · {r['q']} · judge: {r['verdict']}, keywords: {'found' if r['keyword_ok'] else 'missing'}"
+                         f" · reply: {r['reply'][:220]!r}")
     lines += ["", "## Privacy", ""]
     joint = done.get("joint") or {}
     lines.append(f"- Live joint session (Priya and Dev): {len(joint.get('guide') or [])} guide messages; "

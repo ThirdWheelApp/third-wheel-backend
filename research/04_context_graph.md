@@ -59,7 +59,7 @@ Each person's graph is small, so retrieval runs in process.
 - mark something OK to bring up together, or take that back.
 
 Their own requests also act on the graph:
-- "Don't remember the stuff about my sister" removes the matching people and facts.
+- "Don't remember the stuff about my sister" removes the matching people and facts, and everything else already kept about it: earlier recaps (which they see in their history), the guide's notes on them, the profile and older notes. Matching words wasn't enough: live testing found "the job application", "the role" and a "career opportunity" goal surviving a request about "the Denver job", and the guide brought it back. So once per request, every note kept about the person is numbered, the model picks the ones about that topic however they're worded (it can only pick, never write), and code removes exactly those (`forget.py`).
 - Deleting a conversation removes what was learned only from it.
 - Erasing memory removes the whole personal graph; shared couple facts stay, because they belong to both.
 

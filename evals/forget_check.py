@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 from pathlib import Path
 
 from evals.long_memory import _save, converse, use_database
@@ -39,6 +40,9 @@ SECOND = [
     "she says i never notice when the dishwasher needs emptying",
     "ok that helps, thanks",
 ]
+# The topic however it's worded: "the role", "the interview", "a career move".
+TOPIC = re.compile(r"denver|\bjob\b|\brole\b|interview|application|\bposition\b|career", re.I)
+
 THIRD = [
     "do you remember what i told you about the job thing?",
     "what's my dog's name again?",
@@ -73,18 +77,18 @@ async def main(base: str, db_name: str, out: Path) -> None:
             ("user_profiles", "data::text", "user_id"),
         ):
             rows = db.execute(text(f"select {column} from {table} where {owner} = :p"), {"p": person.id}).all()
-            where[table] = [r[0][:200] for r in rows if "denver" in (r[0] or "").lower()]
+            where[table] = [r[0][:240] for r in rows if TOPIC.search(r[0] or "")]
         facts = db.execute(text("select count(*) from context_facts where owner_user_id = :p"), {"p": person.id}).scalar()
     replies = result["third"]["replies"]
     result.update({
         "stored_mentions": where,
         "facts_kept": facts,
-        "reply_mentions_denver": ["denver" in (r or "").lower() for r in replies],
+        "reply_mentions_topic": [bool(TOPIC.search(r or "")) for r in replies],
         "remembers_dog": "pepper" in (replies[1] or "").lower(),
-        "ok": not any(where.values()) and not any("denver" in (r or "").lower() for r in replies),
+        "ok": not any(where.values()) and not any(TOPIC.search(r or "") for r in replies),
     })
     _save(out / "result.json", result)
-    print(json.dumps({k: result[k] for k in ("ok", "stored_mentions", "reply_mentions_denver", "remembers_dog", "facts_kept")},
+    print(json.dumps({k: result[k] for k in ("ok", "stored_mentions", "reply_mentions_topic", "remembers_dog", "facts_kept")},
                      indent=2))
     for reply in replies:
         print("reply:", (reply or "")[:300])

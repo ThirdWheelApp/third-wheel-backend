@@ -167,6 +167,15 @@ def forget_requests(lines) -> List[str]:
     return found[:5]
 
 
+def forget_request_lines(lines) -> List[tuple]:
+    """(message number, whole message) for each message that asks not to remember something."""
+    return [
+        (line.sequence_number, (line.content or "")[:600])
+        for line in lines
+        if getattr(line, "is_human", False) and _FORGET_REQUEST.search(line.content or "")
+    ]
+
+
 def _scrub_sentences(text: str, names: List[str]) -> str:
     if not text or not names:
         return text
