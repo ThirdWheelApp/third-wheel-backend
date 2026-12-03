@@ -30,6 +30,7 @@ from app.config.settings import settings
 from app.db.database import engine, Base
 from app.api.routes import users, sessions, checkins, websocket, groups, notifications, tasks
 from app.api.routes import auth as auth_routes
+from app.api.routes import context_graph as context_graph_routes
 from app.utils.logger import get_logger
 from app.utils.serializers import convert_keys_to_camel
 
@@ -466,6 +467,13 @@ app.include_router(
     auth_routes.router,
     prefix="/api/auth",
     tags=["auth"]
+)
+
+# Before the users router so "/me/context-graph" is never read as a user id.
+app.include_router(
+    context_graph_routes.router,
+    prefix="/api/users",
+    tags=["context-graph"]
 )
 
 app.include_router(

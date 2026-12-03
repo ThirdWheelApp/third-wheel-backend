@@ -265,6 +265,9 @@ async def forget_my_memory(
             JointGuidanceContext.subject_user_id == user_uuid
         ).delete(),
     }
+    from app.context_graph import store as graph_store
+
+    removed["context_graph"] = graph_store.erase_user_graph(db, user_uuid)
     # Only the date of the erase is kept, so the guide can say honestly that it
     # is starting fresh because they cleared their notes.
     from datetime import datetime as _dt

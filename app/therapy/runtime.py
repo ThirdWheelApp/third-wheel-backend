@@ -316,6 +316,31 @@ def _reply_covers_risk(text: str, risk: RiskAssessment) -> bool:
     return True
 
 
+def _graph_leaks(request, reply: str, lines) -> List[str]:
+    """Private-only names (from either partner's context graph) a joint reply uses."""
+    ctx = getattr(request, "joint_context", None)
+    if ctx is None or not reply:
+        return []
+    try:
+        from app.context_graph import service as context_graph
+
+        with SessionLocal() as db:
+            names = context_graph.private_only_names(db, ctx.group_id, [p["id"] for p in ctx.partners])
+        return context_graph.leaked_names(reply, transcript.format_lines(lines), names)
+    except Exception:  # noqa: BLE001
+        logger.warning("context_graph_leak_check_failed")
+        return []
+
+
+def _schedule_graph_update(session_id: str) -> None:
+    try:
+        from app.context_graph import service as context_graph
+
+        context_graph.schedule_extraction(session_id)
+    except Exception:  # noqa: BLE001 - memory must never break the conversation
+        logger.warning("context_graph_schedule_failed")
+
+
 def heat_stop_template(name: str) -> str:
     return (
         f"{name}, I'm stepping in. That was a hit, and hits aren't okay in here, from either of you. "
@@ -840,6 +865,7 @@ class SessionRuntime:
                 self.visible = False
                 self._release_reservation()
             await self._typing(False)
+        _schedule_graph_update(self.session_id)
         if self.session_type == "joint":
             self.rerun = False
             self.evaluate_floor()
@@ -1447,6 +1473,19 @@ class SessionRuntime:
             logger.warning("joint_privacy_regenerate session=%s", self.session_id)
             control, reply = await self._joint_regenerate(JOINT_PRIVACY_CORRECTION, trigger, directive)
             if reply and joint_reply_violations(reply, transcript.format_lines(lines)):
+                reply = JOINT_PRIVACY_FALLBACK
+                control = floor_mod.Control(next="both", expect="choice", length="short")
+        leak = _graph_leaks(request, reply, lines) if reply else []
+        if leak:
+            # A name that exists only in someone's private notes, and nobody has
+            # said here: the draft drew on a private session.
+            logger.warning("joint_graph_leak_regenerate session=%s", self.session_id)
+            control, reply = await self._joint_regenerate(
+                "Your draft mentioned someone or something that hasn't come up in this joint session. Use only "
+                "what the two of them have said here and in their earlier joint sessions.",
+                trigger, directive,
+            )
+            if reply and _graph_leaks(request, reply, lines):
                 reply = JOINT_PRIVACY_FALLBACK
                 control = floor_mod.Control(next="both", expect="choice", length="short")
         if directive and directive.startswith("heat_stop:") and reply:

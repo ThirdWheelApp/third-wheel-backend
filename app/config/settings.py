@@ -57,6 +57,17 @@ class Settings(BaseSettings):
     INVITE_REDIRECT_URL: Optional[str] = None
 
     # ==========================================
+    # CONTEXT GRAPH (app/context_graph)
+    # ==========================================
+    CONTEXT_GRAPH_ENABLED: bool = True
+    # Extract during a private session after this many new messages from the
+    # person (joint sessions: twice as many partner messages), and at the end.
+    CONTEXT_GRAPH_EXTRACT_EVERY: int = 6
+    # How much of the guide's context the graph may use (characters).
+    CONTEXT_GRAPH_PRIVATE_BUDGET_CHARS: int = 5600
+    CONTEXT_GRAPH_JOINT_BUDGET_CHARS: int = 3200
+
+    # ==========================================
     # DEMO MODE CONFIGURATION
     # ==========================================
     # Enable demo mode with mock LLM responses (no API calls)
@@ -81,6 +92,9 @@ class Settings(BaseSettings):
     OPENAI_COMPAT_MODEL: str = "qwen3.6:35b-a3b-bf16"
     OPENAI_COMPAT_CONTEXT_TOKENS: int = 16384
     OPENAI_COMPAT_MAX_OUTPUT_TOKENS: int = 2048
+    # Structured (JSON) calls such as recaps and context-graph extraction can
+    # need more room; a truncated JSON answer is useless.
+    OPENAI_COMPAT_MAX_OUTPUT_TOKENS_JSON: int = 4096
     OPENAI_COMPAT_MAX_CONCURRENCY: int = 2
     OPENAI_COMPAT_REASONING_EFFORT: Optional[str] = "none"
     # With the Anthropic provider: if a call fails (outage, exhausted credits),

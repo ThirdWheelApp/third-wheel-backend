@@ -144,7 +144,10 @@ def _payload(
     stream: bool,
     schema: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    max_output = min(max_tokens, settings.OPENAI_COMPAT_MAX_OUTPUT_TOKENS)
+    cap = settings.OPENAI_COMPAT_MAX_OUTPUT_TOKENS
+    if schema is not None:
+        cap = max(cap, settings.OPENAI_COMPAT_MAX_OUTPUT_TOKENS_JSON)
+    max_output = min(max_tokens, cap)
     system_text, msgs, notes = fit_to_context(
         _system_text(system), messages,
         max_output=max_output, context_tokens=settings.OPENAI_COMPAT_CONTEXT_TOKENS,

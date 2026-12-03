@@ -6,8 +6,9 @@ HTTP + WebSocket API (so the whole pipeline is exercised: debounce, safety
 screen, prompts, memory), then scores transcripts with deterministic checks
 and a rubric judge.
 
-Local/disposable servers only: test users are created with tokens minted from
-the server's local SUPABASE_JWT_SECRET.
+Local/disposable servers only: test users sign up through /api/auth/signup and
+then use access tokens minted here with the server's local signing key, so long
+runs never wait on a refresh.
 """
 
 from __future__ import annotations
@@ -38,21 +39,24 @@ THERAPIST_ID = "therapist"
 @dataclass
 class Person:
     name: str
-    secret: str
+    secret: str = ""  # unused: kept so older callers still construct people the same way
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    tag: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
 
     @property
     def email(self) -> str:
-        return f"{self.name.lower()}.{self.id[:8]}@example.com"
+        return f"{self.name.lower()}.{self.tag}@example.com"
+
+    @property
+    def password(self) -> str:
+        return f"eval-{self.tag}-pass"
 
     @property
     def token(self) -> str:
-        now = int(time.time())
-        return jwt.encode(
-            {"sub": self.id, "email": self.email, "aud": "authenticated", "iat": now, "exp": now + 7200},
-            self.secret,
-            algorithm="HS256",
-        )
+        # Same signing key and claims as the server's own tokens (local servers only).
+        from app.utils.auth import create_access_token
+
+        return create_access_token(self.id, self.email, ttl_seconds=7200)[0]
 
     @property
     def headers(self) -> Dict[str, str]:
@@ -71,9 +75,12 @@ class Api:
         return response.json()
 
     async def init_user(self, person: Person) -> None:
-        await self.call("POST", "/api/users/initialize", person, json={
-            "supabaseUserId": person.id, "email": person.email, "name": person.name,
+        response = await self.client.post("/api/auth/signup", json={
+            "email": person.email, "password": person.password, "name": person.name,
         })
+        if response.status_code >= 400:
+            raise RuntimeError(f"signup {person.name} -> {response.status_code}: {response.text[:200]}")
+        person.id = response.json()["user"]["id"]
 
     async def complete_intake(self, person: Person) -> None:
         """Joint sessions open only after both partners' private intake (the gate)."""

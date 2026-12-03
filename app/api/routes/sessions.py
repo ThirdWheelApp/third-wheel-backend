@@ -415,6 +415,10 @@ async def delete_private_session(
     if session.type != "private" or session.created_by != user_uuid:
         raise HTTPException(status_code=403, detail="Only your own private conversations can be deleted.")
 
+    # What was learned only from this conversation goes too.
+    from app.context_graph import store as graph_store
+
+    graph_store.forget_session(db, sid, user_uuid)
     db.query(LLMCall).filter(LLMCall.session_id == sid).delete(synchronize_session=False)
     db.query(CheckIn).filter(CheckIn.created_from_session == sid).update(
         {CheckIn.created_from_session: None}, synchronize_session=False

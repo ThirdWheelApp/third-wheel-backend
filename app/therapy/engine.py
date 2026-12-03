@@ -8,6 +8,8 @@ safety protocol is appended last. Conversation turns come from transcript.py.
 
 from __future__ import annotations
 
+import logging
+
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -17,6 +19,8 @@ from sqlalchemy.orm import Session as DBSession
 from app.db.models import Message, Session as SessionModel
 from app.therapy import floor as floor_mod, memory, prompts, transcript
 from app.therapy.safety import RiskAssessment, protocol_instructions
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -54,6 +58,29 @@ def load_lines(db: DBSession, session_id) -> List[transcript.ChatLine]:
     return transcript.lines_from_models(rows)
 
 
+def _graph_block_private(db, session, user_id, lines, ctx, opener: bool) -> str:
+    from app.context_graph import service as context_graph
+
+    try:
+        return context_graph.private_block(
+            db, session, user_id, lines, user_name=ctx.user_name,
+            partner_name=ctx.relationship.partner_name or "", group_id=ctx.relationship.group_id, opener=opener,
+        )
+    except Exception:  # noqa: BLE001 - memory must never block a reply
+        logger.exception("context_graph_private_block_failed")
+        return ""
+
+
+def _graph_block_joint(db, session, lines, ctx) -> str:
+    from app.context_graph import service as context_graph
+
+    try:
+        return context_graph.joint_block(db, session, lines, {str(p["id"]): p["name"] for p in ctx.partners})
+    except Exception:  # noqa: BLE001
+        logger.exception("context_graph_joint_block_failed")
+        return ""
+
+
 def build_private_request(
     db: DBSession,
     session: SessionModel,
@@ -67,6 +94,7 @@ def build_private_request(
 ) -> ReplyRequest:
     ctx = memory.load_private_context(db, session, user_id)
     lines = load_lines(db, session.id)
+    ctx.graph_block = _graph_block_private(db, session, user_id, lines, ctx, opener)
     if opener:
         # "Returning" only when there are notes to return to: after the person
         # erases their memory, earlier sessions still exist but nothing is known.
@@ -129,6 +157,7 @@ def build_joint_request(
     if not include_guidance:
         ctx.pacing_gentle = False
     lines = load_lines(db, session.id)
+    ctx.graph_block = _graph_block_joint(db, session, lines, ctx)
     if opener:
         messages = [{"role": "user", "content": prompts.JOINT_OPENER_INSTRUCTION}]
         purpose = "joint_opener"

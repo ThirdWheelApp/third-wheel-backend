@@ -104,6 +104,23 @@ def _merge_relationship(previous: Dict[str, Any], new_profile: Dict[str, Any]) -
     return updated
 
 
+async def _update_context_graph(db: DBSession, session: SessionModel) -> None:
+    """Finish the session's graph extraction before the recap is written. Never raises."""
+    from app.context_graph import service as context_graph
+    from app.context_graph import store as graph_store
+
+    try:
+        if session.type == "joint" and (session.current_context or {}).get("ended_reason") == "safety":
+            # Nothing from a session that ended for safety goes into shared memory.
+            graph_store.forget_couple_session(db, session.id, session.group_id)
+            db.commit()
+            return
+        await context_graph.extract_session(db, session, final=True)
+    except Exception:  # noqa: BLE001
+        logger.exception("context_graph_final_extraction_failed session=%s", session.id)
+        db.rollback()
+
+
 async def summarize_session(db: DBSession, session: SessionModel) -> Dict[str, Any]:
     """Create the recap and memory updates for an ended session. Never raises."""
     if db.query(SessionSummary).filter(SessionSummary.session_id == session.id).first():
@@ -111,6 +128,7 @@ async def summarize_session(db: DBSession, session: SessionModel) -> Dict[str, A
     lines = engine.load_lines(db, session.id)
     if not any(line.is_human for line in lines):
         return {"status": "empty"}
+    await _update_context_graph(db, session)
     try:
         if session.type == "joint":
             return await _summarize_joint(db, session, lines)

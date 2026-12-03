@@ -17,10 +17,12 @@ Database Schema Overview:
 - group_context: Shared context about relationships
 - check_ins: Accountability check-ins
 - llm_calls: LLM API call logging
+- context_entities / context_facts / context_links / context_episodes:
+  each person's context graph (and each couple's shared one)
 """
 
 from sqlalchemy import (
-    Column, String, Integer, Boolean, DateTime, Date, Text,
+    Column, String, Integer, Boolean, DateTime, Date, Text, Float,
     ForeignKey, ARRAY, Index, func
 )
 from sqlalchemy.dialects.postgresql import UUID, JSONB
@@ -594,3 +596,130 @@ class JointGateHold(Base):
     closed_until = Column(DateTime, nullable=False)
     source_session_id = Column(UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="SET NULL"), nullable=True)
     created_at = Column(DateTime, default=func.now(), nullable=False)
+
+
+# ---------------------------------------------------------------------------
+# Context graph
+#
+# Each person has their own graph (scope "user"), built from their private
+# sessions; each couple has a shared one (scope "couple"), built from joint
+# sessions. A fact's visibility decides where it may ever be used:
+#   private    - only in the owner's own private sessions (the default)
+#   shareable  - the owner asked for it to be brought up with their partner;
+#                joint sessions see only its share_label, as an agenda item
+#   shared     - said in a joint session, so both partners heard it
+#   protected  - safety-related; the owner's private sessions only, and it
+#                can never be made shareable
+# See app/context_graph/.
+# ---------------------------------------------------------------------------
+
+class ContextEntity(Base):
+    """A person, pet, place, organisation or topic in a context graph."""
+    __tablename__ = "context_entities"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    scope = Column(String(10), nullable=False)  # "user" | "couple"
+    owner_user_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE", onupdate="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    group_id = Column(UUID(as_uuid=True), ForeignKey("groups.id", ondelete="CASCADE"), nullable=True, index=True)
+    kind = Column(String(20), nullable=False)  # person, pet, place, organization, topic, thing
+    name = Column(String(200), nullable=False)
+    aliases = Column(JSONB, nullable=False, default=list)
+    relation = Column(String(120), nullable=True)  # to the owner: "husband", "mother-in-law"
+    role = Column(String(12), nullable=True)  # "self" or "partner" for the two people at the centre
+    description = Column(Text, nullable=True)
+    mention_count = Column(Integer, nullable=False, default=1)
+    first_seen_at = Column(DateTime, nullable=False, default=func.now())
+    last_seen_at = Column(DateTime, nullable=False, default=func.now())
+    created_at = Column(DateTime, nullable=False, default=func.now())
+    updated_at = Column(DateTime, nullable=False, default=func.now(), onupdate=func.now())
+
+
+class ContextFact(Base):
+    """
+    One thing known about someone: a self-contained statement with its kind,
+    the entities it involves, when it was (or stopped being) true, how sure
+    and how important it is, who may see it, and the person's own words it
+    came from.
+    """
+    __tablename__ = "context_facts"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    scope = Column(String(10), nullable=False)
+    owner_user_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE", onupdate="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    group_id = Column(UUID(as_uuid=True), ForeignKey("groups.id", ondelete="CASCADE"), nullable=True, index=True)
+    # In a couple's graph: which partner this is about (None for both).
+    about_user_id = Column(UUID(as_uuid=True), nullable=True)
+    kind = Column(String(24), nullable=False)
+    text = Column(Text, nullable=False)
+    subject_entity_id = Column(
+        UUID(as_uuid=True), ForeignKey("context_entities.id", ondelete="SET NULL"), nullable=True
+    )
+    entity_ids = Column(JSONB, nullable=False, default=list)
+    importance = Column(Integer, nullable=False, default=3)  # 1-5
+    confidence = Column(Float, nullable=False, default=0.8)
+    visibility = Column(String(12), nullable=False, default="private")
+    sensitivity = Column(String(16), nullable=False, default="none")
+    status = Column(String(12), nullable=False, default="active")  # active | superseded | resolved
+    valid_from = Column(DateTime, nullable=True)
+    valid_to = Column(DateTime, nullable=True)
+    superseded_by = Column(UUID(as_uuid=True), nullable=True)
+    mention_count = Column(Integer, nullable=False, default=1)
+    last_confirmed_at = Column(DateTime, nullable=False, default=func.now())
+    source_session_ids = Column(JSONB, nullable=False, default=list)
+    evidence = Column(JSONB, nullable=False, default=list)  # [{session_id, seq, quote, at}]
+    share_label = Column(String(240), nullable=True)
+    consent = Column(JSONB, nullable=True)  # {quote, at, session_id, via}
+    raised_at = Column(DateTime, nullable=True)  # a shareable item came up in a joint session
+    created_at = Column(DateTime, nullable=False, default=func.now())
+    updated_at = Column(DateTime, nullable=False, default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        Index("ix_context_facts_owner_status", "owner_user_id", "status"),
+        Index("ix_context_facts_group_status", "group_id", "status"),
+    )
+
+
+class ContextLink(Base):
+    """How two facts relate (part of a pattern, led to, triggered by...)."""
+    __tablename__ = "context_links"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    from_fact_id = Column(
+        UUID(as_uuid=True), ForeignKey("context_facts.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    to_fact_id = Column(
+        UUID(as_uuid=True), ForeignKey("context_facts.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    relation = Column(String(24), nullable=False)
+    created_at = Column(DateTime, nullable=False, default=func.now())
+
+
+class ContextEpisode(Base):
+    """One extraction pass over part of a session (which messages, what came out)."""
+    __tablename__ = "context_episodes"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    scope = Column(String(10), nullable=False)
+    owner_user_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE", onupdate="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    group_id = Column(UUID(as_uuid=True), ForeignKey("groups.id", ondelete="CASCADE"), nullable=True)
+    session_id = Column(UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    from_seq = Column(Integer, nullable=False)
+    to_seq = Column(Integer, nullable=False)
+    status = Column(String(12), nullable=False, default="ok")
+    stats = Column(JSONB, nullable=False, default=dict)
+    created_at = Column(DateTime, nullable=False, default=func.now())

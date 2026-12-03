@@ -97,6 +97,8 @@ class PrivateContext:
     days_since_last_session: Optional[int] = None
     # "open", "closed", "closed_own_safety" (this person's own disclosure), or None (no partner)
     joint_status: Optional[str] = None
+    # What the context graph contributes this turn (app/context_graph), already rendered.
+    graph_block: str = ""
 
 
 @dataclass
@@ -111,6 +113,8 @@ class JointContext:
     pacing_gentle: bool = False
     prior_joint_sessions: int = 0
     days_since_last_joint: Optional[int] = None
+    # The couple's shared graph and agenda for this turn, already rendered.
+    graph_block: str = ""
 
     @property
     def partner_names(self) -> List[str]:
@@ -370,7 +374,9 @@ def _render_tasks(tasks: List[Dict[str, Any]]) -> str:
 def has_notes(ctx: PrivateContext) -> bool:
     """Whether the guide remembers anything about earlier conversations."""
     profile = ctx.profile or {}
-    return bool(ctx.private_summaries or ctx.joint_summaries or profile.get("summary") or ctx.legacy_notes)
+    return bool(
+        ctx.private_summaries or ctx.joint_summaries or profile.get("summary") or ctx.legacy_notes or ctx.graph_block
+    )
 
 
 def render_private_context(ctx: PrivateContext) -> str:
@@ -447,13 +453,17 @@ def render_private_context(ctx: PrivateContext) -> str:
             sections.append("Intake answers (in their words):\n" + "\n".join(intake_lines))
     if profile.get("summary"):
         sections.append(f"What you know about them so far:\n{profile['summary']}")
-    for key, label in (
+    profile_lists = (
         ("goals", "Their goals"),
         ("themes", "Recurring themes"),
         ("what_helps", "What tends to help them"),
         ("people", "People in their life"),
         ("identity_notes", "Identity details they've shared (use as stated)"),
-    ):
+    )
+    if ctx.graph_block:
+        # The context graph carries these in more detail, chosen for this turn.
+        profile_lists = (("identity_notes", "Identity details they've shared (use as stated)"),)
+    for key, label in profile_lists:
         value = profile.get(key)
         if value:
             if key == "people":
@@ -491,12 +501,16 @@ def render_private_context(ctx: PrivateContext) -> str:
         sections.append("Practices the couple has agreed to in the app:\n" + _render_tasks(ctx.tasks))
     if ctx.legacy_notes and not ctx.private_summaries:
         sections.append("Older notes from earlier sessions:\n" + _bullets(ctx.legacy_notes, 8))
-    if len(sections) == 1:
+    if len(sections) == 1 and not ctx.graph_block:
         sections.append("Nothing yet: this is a new person.")
     sections.append("</memory>")
     from app.therapy.safety import crisis_resources_block
 
-    return "\n\n".join([crisis_resources_block(), "\n\n".join(sections), context_block])
+    blocks = [crisis_resources_block(), "\n\n".join(sections)]
+    if ctx.graph_block:
+        blocks.append(ctx.graph_block)
+    blocks.append(context_block)
+    return "\n\n".join(blocks)
 
 
 def render_joint_context(ctx: JointContext) -> str:
@@ -536,6 +550,8 @@ def render_joint_context(ctx: JointContext) -> str:
     if ctx.legacy_shared_notes and not ctx.joint_summaries:
         sections.append("Older shared notes:\n" + _bullets(ctx.legacy_shared_notes, 6))
     sections.append("</couple_context>")
+    if ctx.graph_block:
+        sections.append(ctx.graph_block)
     if ctx.pacing_gentle:
         sections.append(
             "<facilitation_setting>\nKeep the pace gentle in this session and never press either partner to "
