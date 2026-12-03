@@ -127,6 +127,15 @@ def test_coming_up_puts_what_is_ahead_first_and_skips_this_conversations_own_mom
     assert [f.id for f in sel.upcoming] == ["f9", "f10", "f12"]
 
 
+def test_a_when_question_finds_the_fact_that_says_since_when():
+    g = _priya_graph()
+    g.facts["f20"] = _fact("f20", "background", "Priya has been working nights since August when the pharmacy cut staff.", [], 2)
+    for i in range(30):  # plenty of other, more important facts
+        g.facts[f"x{i}"] = _fact(f"x{i}", "feeling", f"Priya feels thing number {i} about the family.", [], 4)
+    sel = retrieve.select_private(g, "what are the twins' names? when did all this start again?", now=NOW)
+    assert "f20" in [f.id for f in sel.relevant]
+
+
 def test_budget_keeps_the_context_small():
     g = _priya_graph()
     for i in range(200):
@@ -182,7 +191,7 @@ def test_amounts_must_have_been_said_and_stated_relationships_are_read_directly(
     assert not grounding.unsupported_amounts("Dev lent Vikram $5,000.", ["i lent my brother vikram $5k"])
     assert grounding.stated_relations(["my sponsor gus says call him", "our twins ava and max are six",
                                        "my best friend tasha is a nurse", "my wife doesn't know"]) == [
-        ("gus", "sponsor"), ("ava", "twin"), ("max", "twin"), ("tasha", "best friend"), ("doesn't", "wife")]
+        ("gus", "sponsor"), ("ava", "child"), ("max", "child"), ("tasha", "best friend"), ("doesn't", "wife")]
 
 
 def test_dates_need_a_time_in_their_words_and_recall_questions_are_not_facts():
@@ -906,3 +915,42 @@ def test_after_a_session_what_changed_is_retired_and_what_repeats_is_merged(monk
         assert db.get(ContextFact, ids["nights"]).superseded_by == ids["days"]
         assert days.mention_count == 2
     assert result == {"replaced": 2, "merged": 1}
+
+
+@db_required
+def test_a_different_name_never_merges_into_someone_and_twins_are_children(monkeypatch, couple):
+    # Live run 2: the model pointed "Ava" at Gus (who then became Ava's "twin"), renamed
+    # Tasha "Tasha's wife", called Max "twin/brother" and leaked reasoning into a name.
+    from app.context_graph import service
+    from app.db.database import SessionLocal
+    from app.db.models import ContextEntity, Message, Session
+
+    gus, tasha = uuid.uuid4(), uuid.uuid4()
+    with SessionLocal() as db:
+        db.add(ContextEntity(id=gus, scope=S.SCOPE_USER, owner_user_id=couple["priya"], kind="person", name="Gus",
+                             aliases=[], relation="sponsor", mention_count=1))
+        db.add(ContextEntity(id=tasha, scope=S.SCOPE_USER, owner_user_id=couple["priya"], kind="person", name="Tasha",
+                             aliases=[], relation="best friend", mention_count=1))
+        for seq, text in ((8, "our twins ava and max are six"), (9, "i mixed tasha up with her wife who is a lawyer")):
+            db.add(Message(id=uuid.uuid4(), session_id=couple["session"], sender_id=str(couple["priya"]),
+                           sender_name="Priya", sequence_number=seq, content=text))
+        db.commit()
+
+    def handle(eid):
+        return "e:" + str(eid).replace("-", "")[:8]
+
+    payload = {"links": [], "facts": [], "entities": [
+        {"ref": "n1", "existing_id": handle(gus), "kind": "person", "name": "Ava", "relation": "", "aliases": [], "description": ""},
+        {"ref": "n2", "existing_id": "", "kind": "person", "name": "Max", "relation": "twin/brother", "aliases": [], "description": ""},
+        {"ref": "n3", "existing_id": handle(tasha), "kind": "person", "name": "Tasha's wife", "relation": "", "aliases": [], "description": ""},
+        {"ref": "n4", "existing_id": "", "kind": "person", "name": "Noah's sister (implied, but let's stick to explicit mentions)",
+         "relation": "", "aliases": [], "description": ""},
+    ]}
+    _scripted(monkeypatch, [payload])
+    with SessionLocal() as db:
+        asyncio.run(service.extract_session(db, db.get(Session, couple["session"]), final=True))
+        people = {e.name: e for e in db.query(ContextEntity).filter(ContextEntity.owner_user_id == couple["priya"]).all()}
+    assert people["Gus"].relation == "sponsor" and "Ava" not in (people["Gus"].aliases or [])
+    assert people["Ava"].relation == "child" and people["Max"].relation == "child"
+    assert people["Tasha"].relation == "best friend" and "Tasha's wife" in people
+    assert not any("implied" in name for name in people)

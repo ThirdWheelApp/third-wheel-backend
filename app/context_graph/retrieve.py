@@ -48,7 +48,16 @@ _SYNONYMS = {
     "hubby": "husband", "bf": "boyfriend", "gf": "girlfriend",
     "sis": "sister", "bro": "brother", "kid": "child", "kids": "child", "son": "child", "daughter": "child",
     "mil": "mother-in-law", "fil": "father-in-law", "ex": "ex", "bff": "friend",
+    # "when did it start?" should find "since August".
+    "began": "start", "begin": "start", "beginning": "start", "since": "start",
 }
+# Questions about time: facts that carry a date or a month get a lift.
+_WHEN_QUESTION = re.compile(r"\b(?:when|what (?:date|day|month|year)|how long|since when)\b", re.I)
+_TIME_WORD = re.compile(
+    r"\b(?:january|february|march|april|may|june|july|august|september|october|november|december|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|yesterday|last (?:week|month|year)|ago|since|\d{4})\b",
+    re.I,
+)
 
 _TOKEN = re.compile(r"[a-z0-9]+(?:'[a-z]+)?")
 
@@ -199,12 +208,14 @@ def rank_facts(graph: Graph, query_text: str, now: datetime, facts: Optional[Lis
     walk = personalized_pagerank(adjacency, seeds)
     graph_scores = _normalize({k[2:]: v for k, v in walk.items() if k.startswith("f:") and k[2:] in allowed})
 
+    temporal = bool(_WHEN_QUESTION.search(query_text or ""))
     scores = {}
     for fact in facts:
         scores[fact.id] = (
             0.45 * lexical.get(fact.id, 0.0)
             + 0.30 * graph_scores.get(fact.id, 0.0)
             + 0.25 * salience(fact, now)
+            + (0.15 if temporal and (fact.valid_from or _TIME_WORD.search(fact.text)) else 0.0)
         )
     return Ranked(scores=scores, lexical=lexical, graph=graph_scores)
 

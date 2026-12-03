@@ -359,7 +359,8 @@ def unsupported_amounts(text: str, sources: Iterable[str]) -> Set[str]:
     return claimed - known
 
 
-_SINGULAR = {"twins": "twin", "kids": "child", "kid": "child", "children": "child", "siblings": "sibling"}
+# "our twins ava and max" are the person's children (a lone "twin" would mean their own twin).
+_SINGULAR = {"twins": "child", "kids": "child", "kid": "child", "children": "child", "siblings": "sibling"}
 _STATED = re.compile(
     rf"(?<![\w'’])(?:my|our)\s+(?P<best>best\s+)?(?P<rel>{_REL})\s+(?P<a>[a-z][a-z'’-]{{1,24}})"
     rf"(?:\s*(?:,|and|&)\s*(?P<b>[a-z][a-z'’-]{{1,24}}))?",

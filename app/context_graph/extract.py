@@ -219,6 +219,36 @@ def _render_chunk(lines: Sequence[ChunkLine]) -> str:
     return "\n".join(out)
 
 
+_JUNK_NAME = re.compile(r"[()\[\]{}:;]|\b(?:implied|actually|let's|stick to|mentioned|introduced|unknown|unnamed)\b", re.I)
+
+
+def _descriptive(name: str) -> bool:
+    """'my husband', "Dev's mom", 'the twins': a description, not someone's name."""
+    lowered = (name or "").strip().lower().replace("’", "'")
+    return (
+        "'s " in lowered + " "
+        or lowered.startswith(("my ", "his ", "her ", "their ", "our ", "the "))
+        or bool(grounding.families_in(name))
+    )
+
+
+def _plausibly_same(row: ContextEntity, name: str, aliases: List[str]) -> bool:
+    """
+    Whether the model's "this is the existing entity" can be right. It once
+    pointed "Ava" at Gus, and "Tasha's wife" at Tasha (then renamed her).
+    """
+    proposed = normalize(name)
+    labels = {normalize(row.name)} | {normalize(a) for a in (row.aliases or [])}
+    if proposed in labels or any(normalize(a) in labels for a in aliases):
+        return True
+    first = normalize(row.name).split()[0] if normalize(row.name) else ""
+    if first and re.search(rf"\b{re.escape(first)}'s\b", proposed):
+        return False  # "Tasha's wife" is someone else
+    if _descriptive(name) or _descriptive(row.name or ""):
+        return True  # "my husband" for Dev, or learning the name of "Dev's mom"
+    return bool(set(proposed.split()) & set(" ".join(labels).split()))  # "Maya" and "Maya Chen"
+
+
 class _Merger:
     """Applies a validated extraction to one graph (one scope)."""
 
@@ -282,12 +312,10 @@ class _Merger:
         if not families:
             return relation, False
         labels = [label for label in [name] + aliases if label]
-        for family in families:
-            if any(grounding.relation_supported(family, label, "", self.said, []) for label in labels):
-                return relation, True
-        named = grounding.families_in(" ".join(labels))
-        if any(grounding.supports(named, family) for family in families):
-            return relation, False
+        said = {f for f in families if any(grounding.relation_supported(f, label, "", self.said, []) for label in labels)}
+        named = {f for f in families if grounding.supports(grounding.families_in(" ".join(labels)), f)}
+        if said | named == families:  # every part of it ("twin/brother" needs both)
+            return relation, bool(said)
         if count:
             self.stats.entity_relations_cleared += 1
         return "", False
@@ -300,9 +328,9 @@ class _Merger:
         rows = [r for r in self._entity_rows() if r.kind in ("person", "pet") and r.role not in ("self", "partner")]
         for name, relation in stated:
             for row in rows:
-                labels = [normalize(label) for label in [row.name] + list(row.aliases or []) if label]
-                if not any(label == name or label.split()[0] == name for label in labels if label):
-                    continue
+                own = normalize(row.name or "")
+                if not own or (own != name and own.split()[0] != name):
+                    continue  # their own name only: an alias can be a mistake ("Ava" on Gus)
                 if row.relation and grounding.families_in(row.relation) & grounding.families_in(relation):
                     continue
                 row.relation = relation
@@ -318,9 +346,11 @@ class _Merger:
             relation = str(item.get("relation") or "").strip()[:120]
             aliases = [str(a).strip()[:80] for a in (item.get("aliases") or []) if str(a).strip()][:6]
             description = str(item.get("description") or "").strip()[:300]
-            if not name:
-                continue
+            if not name or len(name) > 60 or _JUNK_NAME.search(name):
+                continue  # the model's reasoning leaking into a name, not a name
             row = rows.get(self.ent_handles.get(str(item.get("existing_id") or "").strip(), ""))
+            if row is not None and not _plausibly_same(row, name, aliases):
+                row = None
             if row is None:
                 row = self._match_entity(rows.values(), name, aliases, "", kind)
             said_now = False
@@ -344,7 +374,9 @@ class _Merger:
                 # A fuller name replaces a shorter one it contains ("Maya" -> "Maya Chen");
                 # a different name never replaces a real one: it becomes an alias.
                 if normalize(row.name) != normalize(name):
-                    if normalize(row.name) in normalize(name) and row.role != "self":
+                    fuller = normalize(row.name) in normalize(name) and not _descriptive(name)
+                    learned = _descriptive(row.name or "") and not _descriptive(name)  # "Dev's mom" is Anita
+                    if (fuller or learned) and row.role not in ("self", "partner"):
                         old = row.name
                         row.name = name
                         aliases = aliases + [old]
