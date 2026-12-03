@@ -757,6 +757,37 @@ def test_a_misfiled_confirm_becomes_its_own_fact_and_a_stated_habit_gets_a_secon
 
 
 @db_required
+def test_what_helps_them_is_kept_in_their_words_when_the_model_skips_it_twice(monkeypatch, couple):
+    from app.context_graph import service
+    from app.db.database import SessionLocal
+    from app.db.models import ContextFact, Message, Session
+
+    said = {8: "journaling before bed is the one thing that helps me sleep",
+            9: "please remember that the only thing that helps is walking",   # about memory: left to the model
+            10: "i want you to be direct with me, not just validate everything i say"}
+    with SessionLocal() as db:
+        for seq, text in said.items():
+            db.add(Message(id=uuid.uuid4(), session_id=couple["session"], sender_id=str(couple["priya"]),
+                           sender_name="Priya", sequence_number=seq, content=text))
+        db.commit()
+    first = {"entities": [], "links": [], "facts": [
+        _fact_item("f1", "Priya and Dev live in Austin.", "we live in austin", 6, kind="background")]}
+    calls = _scripted(monkeypatch, [first, {"entities": [], "links": [], "facts": []}])
+    with SessionLocal() as db:
+        stats = asyncio.run(service.extract_session(db, db.get(Session, couple["session"]), final=True))
+        facts = {f.text: f for f in db.query(ContextFact).filter(ContextFact.owner_user_id == couple["priya"]).all()}
+
+    # The second look was asked first.
+    assert any('"journaling before bed is the one thing that helps me sleep" (message 8)' in c["messages"][0]["content"]
+               for c in calls if "STILL MISSING" in c["messages"][0]["content"])
+    kept = facts['Priya said: "journaling before bed is the one thing that helps me sleep"']
+    assert (kept.kind, kept.visibility, kept.evidence[0]["seq"]) == ("what_helps", S.PRIVATE, 8)
+    assert facts['Priya said: "i want you to be direct with me, not just validate everything i say"'].kind == "preference"
+    assert not any("walking" in text for text in facts)
+    assert sum(chunk.preferences_kept for chunk in stats) == 2
+
+
+@db_required
 def test_asking_for_help_to_raise_something_together_is_never_dropped_as_a_question(monkeypatch, couple):
     from app.context_graph import service
     from app.db.database import SessionLocal

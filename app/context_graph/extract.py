@@ -126,6 +126,7 @@ class Stats:
     safety_kept: int = 0
     confirm_misfiled: int = 0
     preferences_missing: int = 0
+    preferences_kept: int = 0
     entities_new: int = 0
     links: int = 0
     raised: int = 0
@@ -848,6 +849,16 @@ async def extract_chunk(
         merger.stats.preferences_missing = len(grounding.unheard_preferences(said, merger.cited))
 
     if not couple:
+        # What helps them or what they want, said outright and still in no fact after the second
+        # look, is kept in their own words (private, like everything from a private session).
+        by_seq = {l.seq: l for l in lines}
+        for seq, kind, words in grounding.preferences_to_keep(said, merger.cited)[:3]:
+            words = re.sub(r"\s+", " ", words).strip()[:280]
+            merger.new_fact(
+                kind=kind, text=f'{owner_name or "They"} said: "{words}"', entity_ids=[], importance=3,
+                confidence=1.0, valid_from=None, sensitivity="none", visibility=S.PRIVATE, line=by_seq[seq], quote=words,
+            )
+            merger.stats.preferences_kept += 1
         net = re.compile(_SAFETY_NET + (
             rf"|\b(?:scared|afraid|terrified) of (?:him|her|them|{re.escape(partner_name.lower())})\b"
             if partner_name else r"|\b(?:scared|afraid|terrified) of (?:him|her|them)\b"), re.I)

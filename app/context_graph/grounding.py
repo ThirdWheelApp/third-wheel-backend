@@ -320,6 +320,32 @@ def unheard_preferences(said: Sequence[Tuple[int, str]], cited: Iterable[int]) -
             if seq not in cited and _PREFERENCE.search(text or "") and not (text or "").rstrip().endswith("?")]
 
 
+# Kept in their own words when the model still hasn't recorded them after the
+# second look (a replay missed "journaling before bed helps me sleep" twice).
+# Likes and dislikes are left to the model; a request about memory never counts.
+_KEEP_WORDS = {
+    "what_helps": re.compile(r"\b(?:helps me|helped me|calms me|calmed me|relax(?:es|ed)? me|(?:the )?only thing that|"
+                             r"makes? me feel (?:better|calm|safe|okay|ok)|wind(?:s|ing)? down|unwind|cope\b|coping)", re.I),
+    "preference": re.compile(r"\b(?:i want you to|i'd rather you|i need you to|don't want you to)\b", re.I),
+    "value": re.compile(r"\b(?:what matters(?: most)? to me|(?:is|are) important to me)\b", re.I),
+}
+_ABOUT_MEMORY = re.compile(r"\b(?:remember|forget|store|stored|record|write (?:it|that|this) down|notes?)\b", re.I)
+
+
+def preferences_to_keep(said: Sequence[Tuple[int, str]], cited: Iterable[int]) -> List[Tuple[int, str, str]]:
+    """(message number, kind, text) of what helps them or what they want, said outright and still in no fact."""
+    cited = set(cited)
+    out = []
+    for seq, text in said:
+        if seq in cited or not text or text.rstrip().endswith("?") or _ABOUT_MEMORY.search(text):
+            continue
+        for kind, pattern in _KEEP_WORDS.items():
+            if pattern.search(text):
+                out.append((seq, kind, text))
+                break
+    return out
+
+
 def missing_specifics(said: Sequence[Tuple[int, str]], facts: Iterable, entities: Iterable) -> List[Specific]:
     """
     Money, dates and things they named in these messages that no fact (or
