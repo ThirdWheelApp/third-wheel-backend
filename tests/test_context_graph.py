@@ -718,3 +718,30 @@ def test_changed_amounts_keep_history_invented_sums_and_questions_are_dropped(mo
     assert not any("12,700" in t or "asked for" in t for t in texts)
     assert gus.relation == "sponsor"
     assert stats[0].dropped_number == 1 and stats[0].relations_learned == 1 and stats[0].superseded == 1
+
+
+@db_required
+def test_an_update_that_changes_the_subject_adds_instead_of_overwriting(monkeypatch, couple):
+    from app.context_graph import service
+    from app.db.database import SessionLocal
+    from app.db.models import ContextFact, Message, Session
+
+    start_id = uuid.uuid4()
+    with SessionLocal() as db:
+        db.add(ContextFact(id=start_id, scope=S.SCOPE_USER, owner_user_id=couple["priya"], kind="background",
+                           text="Priya's insomnia started in August when her hospital shifts changed.", entity_ids=[],
+                           importance=3, confidence=0.9, visibility=S.PRIVATE, sensitivity="none", status=S.ACTIVE,
+                           mention_count=1, source_session_ids=[], evidence=[]))
+        db.add(Message(id=uuid.uuid4(), session_id=couple["session"], sender_id=str(couple["priya"]),
+                       sender_name="Priya", sequence_number=8, content="work has been slow, mostly small residential jobs"))
+        db.commit()
+    handle = "f:" + str(start_id).replace("-", "")[:8]
+    _scripted(monkeypatch, [{"entities": [], "links": [], "facts": [
+        _fact_item("f1", "Work has been slow for Priya, mostly small residential jobs.",
+                   "work has been slow, mostly small residential jobs", 8, op="update", target=handle, kind="background"),
+    ]}])
+    with SessionLocal() as db:
+        asyncio.run(service.extract_session(db, db.get(Session, couple["session"]), final=True))
+        texts = {f.text: f.status for f in db.query(ContextFact).filter(ContextFact.owner_user_id == couple["priya"]).all()}
+    assert texts["Priya's insomnia started in August when her hospital shifts changed."] == S.ACTIVE
+    assert texts["Work has been slow for Priya, mostly small residential jobs."] == S.ACTIVE

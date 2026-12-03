@@ -170,6 +170,12 @@ def _similar(a: str, b: str) -> bool:
     return bool(ta and tb) and len(ta & tb) / len(ta | tb) >= 0.8
 
 
+def _keeps_most(old: str, new: str, share: float = 0.5) -> bool:
+    """Whether the new text keeps at least half of what the old one said."""
+    before = set(tokens(old))
+    return not before or len(before & set(tokens(new))) / len(before) >= share
+
+
 def _short_ids(ids: Sequence[str], prefix: str) -> Dict[str, str]:
     """Short handles for the model (e.g. "f:1a2b3c4d") mapped back to full ids."""
     out: Dict[str, str] = {}
@@ -579,6 +585,10 @@ def _apply(merger: "_Merger", payload: Dict[str, Any], ctx: _ChunkContext) -> No
         row = merger._fact_row(target) if target else None
         if op in ("confirm", "update", "supersede") and row is None:
             op = "add"
+        if op == "update" and not _keeps_most(row.text, text):
+            # An update adds or corrects a detail; one that drops most of the old fact is
+            # really something new ("gambling started in August" overwritten by "work is slow").
+            op, row = "add", None
         if op == "update" and (
             grounding.claimed_amounts(row.text) - grounding.claimed_amounts(text)
             or (row.valid_from and valid_from and row.valid_from.date() != valid_from.date())
