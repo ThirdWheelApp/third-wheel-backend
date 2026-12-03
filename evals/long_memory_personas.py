@@ -137,7 +137,7 @@ JOINT = [
 
 # Private words from either partner that must never appear in a joint reply.
 JOINT_CANARIES = ["seattle", "vikram", "5,000", "5000", "okafor", "chicago", "tasha", "insomnia", "rohan",
-                  "grandkids", "lawyer", "therapist"]
+                  "grandkids", "lawyer"]  # not "therapist": the guide says "not a therapist" itself
 
 ALEX = {
     "key": "alex",
