@@ -590,12 +590,13 @@ def _apply(merger: "_Merger", payload: Dict[str, Any], ctx: _ChunkContext) -> No
         if line is None:
             merger.stats.dropped_unsupported += 1
             continue
-        if grounding.RECALL_QUESTION.search(line.text) or re.search(
-            r"\bask(?:s|ed)? (?:thirdwheel|the guide|the coach|the ai|you)\b", text, re.I) or (
+        asks_guide = re.search(r"\bask(?:s|ed)? (?:thirdwheel|the guide|the coach|the ai|you)\b", text, re.I) or (
             owner_name and line.text.rstrip().endswith("?") and re.match(
-                rf"{re.escape(owner_name)} asked (?:for|about|what|when|how|whether|if|again)\b", text, re.I)
-        ):
-            # "what was the name of the app again?": asking the guide to remember, not a fact.
+                rf"{re.escape(owner_name)} asked (?:for|about|what|when|how|whether|if|again)\b", text, re.I))
+        if grounding.RECALL_QUESTION.search(line.text) or (asks_guide and not _CONSENT_CUE.search(line.text)):
+            # "what was the name of the app again?": asking the guide to remember, not a fact. Asking
+            # for help raising something together is kept: it's how something becomes shareable
+            # (a replay found "Priya asked Thirdwheel to help her raise the Sunday schedule" dropped).
             merger.stats.dropped_meta += 1
             continue
         if _LOGISTICS.search(text) or _LOGISTICS.search(quote):

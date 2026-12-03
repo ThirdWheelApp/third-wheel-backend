@@ -754,6 +754,35 @@ def test_a_misfiled_confirm_becomes_its_own_fact_and_a_stated_habit_gets_a_secon
 
 
 @db_required
+def test_asking_for_help_to_raise_something_together_is_never_dropped_as_a_question(monkeypatch, couple):
+    from app.context_graph import service
+    from app.db.database import SessionLocal
+    from app.db.models import ContextFact, Message, Session
+
+    with SessionLocal() as db:
+        db.add(Message(id=uuid.uuid4(), session_id=couple["session"], sender_id=str(couple["priya"]),
+                       sender_name="Priya", sequence_number=8, content="what was the name of that app again?"))
+        db.commit()
+    ask = "i want to talk to dev about this together in our joint session, can you help me bring it up?"
+    payload = {"entities": [], "links": [], "facts": [
+        _fact_item("f1", "Priya and Dev live in Austin.", "we live in austin", 6, kind="background"),
+        # A replay found this wording dropped as "a question to the guide".
+        _fact_item("f2", "Priya asked Thirdwheel to help her bring up Sunday dinners with Dev in a joint session.",
+                   ask, 3, kind="goal", consent=ask, label="Sunday dinners"),
+        _fact_item("f3", "Priya asked Thirdwheel what the app was called.", "what was the name of that app again?", 8),
+    ]}
+    _scripted(monkeypatch, [payload])
+    with SessionLocal() as db:
+        stats = asyncio.run(service.extract_session(db, db.get(Session, couple["session"]), final=True))
+        facts = {f.text: f for f in db.query(ContextFact).filter(ContextFact.owner_user_id == couple["priya"]).all()}
+
+    raised = facts["Priya asked Thirdwheel to help her bring up Sunday dinners with Dev in a joint session."]
+    assert (raised.visibility, raised.share_label) == (S.SHAREABLE, "Sunday dinners")
+    assert "Priya asked Thirdwheel what the app was called." not in facts
+    assert stats[0].dropped_meta == 1
+
+
+@db_required
 def test_a_tidy_up_never_merges_facts_that_say_different_things(monkeypatch, couple):
     import re as _re
 
