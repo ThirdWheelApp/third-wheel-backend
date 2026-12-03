@@ -18,7 +18,7 @@ class Settings(BaseSettings):
 
     Configuration is divided into sections:
     - Database: PostgreSQL connection
-    - Supabase: Authentication and JWT handling
+    - Sign-in: password accounts and access tokens
     - Anthropic: LLM API configuration
     - Agent: Agent behavior parameters
     - Session: Session management settings
@@ -37,22 +37,24 @@ class Settings(BaseSettings):
     STARTUP_DB_INIT_WAIT_SECONDS: int = 15
 
     # ==========================================
-    # SUPABASE CONFIGURATION
+    # SIGN-IN (accounts live in this database)
     # ==========================================
-    SUPABASE_URL: str
-    SUPABASE_ANON_KEY: str
-    SUPABASE_JWT_SECRET: str
-    # Service role key for admin operations (e.g., inviteUserByEmail)
-    # Optional - only needed for partner invitation feature
+    # Key that signs access tokens. Set a long random value in production.
+    # Until it is set, the old SUPABASE_JWT_SECRET value is used as the key
+    # (only the value: Supabase's service is no longer used).
+    AUTH_JWT_SECRET: Optional[str] = None
+    AUTH_ACCESS_TOKEN_TTL_SECONDS: int = 3600
+    AUTH_REFRESH_TOKEN_TTL_DAYS: int = 60
+    # Legacy: only read as a fallback signing key (see AUTH_JWT_SECRET).
+    SUPABASE_JWT_SECRET: Optional[str] = None
+    SUPABASE_URL: Optional[str] = None
+    SUPABASE_ANON_KEY: Optional[str] = None
     SUPABASE_SERVICE_ROLE_KEY: Optional[str] = None
-    # Redirect URL used in Supabase partner invitation emails.
-    # Example values:
+    # Where a partner invitation link points. The app shares the link itself
+    # (no email is sent). Example values:
     # - Production web: https://your-frontend-domain.com
-    # - Local web: http://localhost:8082
     # - Native deep link: thirdwheel://signup
     INVITE_REDIRECT_URL: Optional[str] = None
-    # Disable locally/tests to exercise invite acceptance without sending email.
-    INVITE_EMAIL_DELIVERY_ENABLED: bool = True
 
     # ==========================================
     # DEMO MODE CONFIGURATION

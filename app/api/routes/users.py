@@ -6,12 +6,10 @@ from fastapi import APIRouter, Depends, HTTPException, status, Request
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from typing import Optional
-import httpx
 from app.db.database import get_db
 from app.db.models import User
 from app.schemas.schemas import UserCreate, UserResponse, InvitePartnerRequest, InvitePartnerResponse
 from app.utils.auth import get_current_user, get_current_user_optional
-from app.utils.supabase_admin import delete_auth_user, invite_user_by_email, is_admin_configured
 from app.utils.logger import get_logger
 from app.config.settings import settings
 from app.services.invitation_service import create_or_reuse_pending_relationship, normalize_email
@@ -85,19 +83,12 @@ async def initialize_user(
     db: Session = Depends(get_db)
 ):
     """
-    Initialize user after Supabase signup.
+    Confirm the signed-in account exists and return it.
 
-    Called by frontend after supabase.auth.signUp().
-    Creates user record in our database using Supabase user ID as primary key.
-
-    Security model:
-    - With a Bearer token (current app): the token's subject must equal
-      supabaseUserId, and an existing account under the same email is only
-      moved to the new id when the token's email claim matches.
-    - Without a token (older app builds, or right after signup when email
-      confirmation is pending): only brand-new accounts can be created. An
-      existing account is never re-pointed to a caller-supplied id, which
-      previously allowed taking over anyone's account knowing only their email.
+    Accounts are created by /api/auth/signup; older app builds still call this
+    afterwards. It requires the account's own access token (the token's
+    subject must equal supabaseUserId, kept as the field name for those
+    builds) and never creates or re-points an account.
     """
     from app.utils.auth import verify_token
 
@@ -108,76 +99,17 @@ async def initialize_user(
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid supabase_user_id")
 
-    token_payload = None
     auth_header = request.headers.get("authorization") or ""
-    if auth_header.lower().startswith("bearer "):
-        token_payload = verify_token(auth_header.split(" ", 1)[1].strip())
-        if token_payload.get("sub") != str(requested_id):
-            raise HTTPException(status_code=403, detail="Token does not match this account")
-    token_email = normalize_email(token_payload.get("email")) if token_payload and token_payload.get("email") else None
-    requested_email = normalize_email(user_data.email)
+    if not auth_header.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Please sign in.")
+    token_payload = verify_token(auth_header.split(" ", 1)[1].strip())
+    if token_payload.get("sub") != str(requested_id):
+        raise HTTPException(status_code=403, detail="Token does not match this account")
 
-    # Check if user already exists (by Supabase ID)
     existing = db.query(User).filter(User.id == requested_id).first()
-
-    if existing:
-        if token_payload is None and normalize_email(existing.email) != requested_email:
-            raise HTTPException(status_code=409, detail="Account already initialized")
-        return existing
-
-    # Also check by email (handles re-signup with new Supabase ID)
-    existing_by_email = db.query(User).filter(
-        User.email == user_data.email
-    ).first()
-
-    if existing_by_email and (token_email is None or token_email != normalize_email(existing_by_email.email)):
-        logger.warning("Refusing to re-point an existing account without a matching verified email")
-        raise HTTPException(
-            status_code=409,
-            detail="An account with this email already exists. Please log in.",
-        )
-
-    if existing_by_email:
-        # User re-signed up with new Supabase account - migrate their ID
-        new_id = uuid.UUID(user_data.supabase_user_id)
-        if existing_by_email.id != new_id:
-            old_id = existing_by_email.id
-            logger.warning(
-                "User email already exists with different ID; migrating user ID "
-                f"old_id={old_id} new_id={new_id}"
-            )
-
-            # Update array references that are not covered by FK cascades.
-            db.execute(
-                text(
-                    """
-                    UPDATE sessions
-                    SET participants = array_replace(participants, :old_id, :new_id)
-                    WHERE :old_id = ANY(participants)
-                    """
-                ),
-                {"old_id": old_id, "new_id": new_id},
-            )
-
-            existing_by_email.id = new_id
-
-        existing_by_email.name = user_data.name  # Update name too in case it changed
-        db.commit()
-        db.refresh(existing_by_email)
-        return existing_by_email
-
-    # Create new user with Supabase UUID as primary key
-    user = User(
-        id=uuid.UUID(user_data.supabase_user_id),  # Use Supabase ID as primary key
-        email=user_data.email,
-        name=user_data.name
-    )
-
-    db.add(user)
-    db.commit()
-    db.refresh(user)
-
-    return user
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Account not found. Please sign up again.")
+    return existing
 
 
 @router.get("/me", response_model=UserResponse)
@@ -354,7 +286,7 @@ async def delete_my_account(
       shared memory: those transcripts contain their words. The partner's own
       private sessions are detached first and kept.
     - Their profile, notifications and the counselor's memory of them.
-    - Their sign-in, when the server has Supabase admin access.
+    - Their sign-in: the password and sessions live in the account row.
     """
     from sqlalchemy import or_
 
@@ -369,8 +301,8 @@ async def delete_my_account(
     user_uuid = uuid.UUID(current_user_id)
     user = db.query(User).filter(User.id == user_uuid).first()
     if not user:
-        # Nothing left on our side; still try to remove the sign-in.
-        return {"deleted": True, "signInRemoved": await delete_auth_user(current_user_id)}
+        # Nothing left: the sign-in lived in the account row.
+        return {"deleted": True, "signInRemoved": True}
 
     groups = db.query(Group).filter(
         or_(Group.partner1_id == user_uuid, Group.partner2_id == user_uuid)
@@ -410,12 +342,12 @@ async def delete_my_account(
     db.query(User).filter(User.id == user_uuid).delete(synchronize_session=False)
     db.commit()
 
-    sign_in_removed = await delete_auth_user(current_user_id)
+    # The password and sessions (auth_refresh_tokens) go with the account row.
     logger.info(
-        "account_deleted sessions=%s relationships=%s sign_in_removed=%s",
-        len(session_ids), len(group_ids), sign_in_removed,
+        "account_deleted sessions=%s relationships=%s",
+        len(session_ids), len(group_ids),
     )
-    return {"deleted": True, "signInRemoved": sign_in_removed}
+    return {"deleted": True, "signInRemoved": True}
 
 
 @router.get("/{user_id}", response_model=UserResponse)
@@ -463,17 +395,14 @@ async def invite_partner(
     db: Session = Depends(get_db)
 ):
     """
-    Send partner invitation email via Supabase.
+    Prepare a partner invitation and return its link.
 
-    Uses Supabase's inviteUserByEmail API to send an invitation email
-    to the partner. The partner will receive an email with a link to
-    sign up for the app.
+    No email is sent: the app shares the link (Messages, email, anything).
+    Opening it starts sign-up in invite mode for the partner.
 
     Authentication is optional:
     - If authenticated: Uses current_user_id from token
     - If not authenticated: Uses inviter_user_id from request body (for onboarding flow)
-
-    Requires SUPABASE_SERVICE_ROLE_KEY when INVITE_EMAIL_DELIVERY_ENABLED=true.
     """
     logger.info(f"Partner invitation request: partner_email={invite_data.partner_email}, "
                 f"authenticated_user={current_user_id}, "
@@ -571,75 +500,21 @@ async def invite_partner(
             relationship_type=group.relationship_type,
             is_long_distance=group.is_long_distance,
         )
-
-        if settings.INVITE_EMAIL_DELIVERY_ENABLED:
-            if not is_admin_configured():
-                logger.error("Partner invitation failed: SUPABASE_SERVICE_ROLE_KEY not configured")
-                raise HTTPException(
-                    status_code=status.HTTP_501_NOT_IMPLEMENTED,
-                    detail="Partner invitation feature is not configured. Please set SUPABASE_SERVICE_ROLE_KEY."
-                )
-
-            # Send invitation using direct HTTP call to Supabase Admin API.
-            # This avoids dependency issues with the supabase-py client.
-            await invite_user_by_email(
-                email=invite_data.partner_email,
-                redirect_to=redirect_to,
-                data={
-                    "invited_by": inviter_id,
-                    "inviter_name": inviter_name,
-                    "inviter_email": inviter_email,
-                    "group_id": str(group.id),
-                    "relationship_type": group.relationship_type,
-                    "relationship_description": group.relationship_description,
-                    "is_long_distance": group.is_long_distance,
-                    "needs_onboarding": True,
-                }
-            )
-        else:
-            logger.info("Invite email delivery disabled; returning invite URL without sending email")
-
-        logger.info(f"Partner invitation sent successfully to {invite_data.partner_email} by user {inviter_id}")
+        logger.info("partner_invite_link_ready")
 
         return InvitePartnerResponse(
             success=True,
-            message=f"Invitation prepared for {invite_data.partner_email}",
+            message="Invitation link ready to share",
             group_id=group.id,
             invite_url=redirect_to,
-        )
-
-    except httpx.HTTPStatusError as e:
-        # Surface actionable errors from Supabase instead of collapsing into HTTP 500.
-        upstream_status = e.response.status_code if e.response else status.HTTP_502_BAD_GATEWAY
-        upstream_body = e.response.text if e.response else str(e)
-        normalized_body = upstream_body.lower()
-
-        if upstream_status == status.HTTP_429_TOO_MANY_REQUESTS:
-            detail = "Invite rate limit reached. Please wait a few minutes and try again."
-            raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=detail)
-
-        if upstream_status == status.HTTP_422_UNPROCESSABLE_ENTITY:
-            if "already" in normalized_body and ("registered" in normalized_body or "invited" in normalized_body):
-                detail = "This partner has already been invited or already has an account."
-                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
-
-            detail = (
-                "Invite configuration is invalid. Check Supabase Auth URL configuration "
-                "(Site URL and redirect allowlist)."
-            )
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=detail)
-
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Invite provider error ({upstream_status}). Please try again."
         )
 
     except HTTPException:
         raise
 
     except Exception as e:
-        logger.error(f"Failed to send partner invitation: {e}", exc_info=True)
+        logger.error(f"Failed to prepare partner invitation: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to send invitation: {str(e)}"
+            detail="Couldn't prepare the invitation. Please try again."
         )

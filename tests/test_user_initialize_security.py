@@ -1,11 +1,13 @@
-"""Regression tests: /api/users/initialize must not allow account takeover."""
+"""Regression tests: /api/users/initialize must not allow account takeover.
+
+Accounts are created by /api/auth/signup; initialize only confirms the
+signed-in account and never creates or re-points one.
+"""
 
 import os
-import time
 import uuid
 
 import pytest
-from jose import jwt
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
 
@@ -29,15 +31,10 @@ def client():
     Base.metadata.drop_all(bind=engine)
 
 
-def _token(sub: str, email: str) -> str:
-    from app.config.settings import settings
-
-    now = int(time.time())
-    return jwt.encode(
-        {"sub": sub, "email": email, "aud": "authenticated", "iat": now, "exp": now + 3600},
-        settings.SUPABASE_JWT_SECRET,
-        algorithm="HS256",
-    )
+def _signup(client, email, name="Person"):
+    response = client.post("/api/auth/signup", json={"email": email, "password": "pass-123456", "name": name})
+    assert response.status_code == 200, response.text
+    return response.json()
 
 
 def _init(client, user_id, email, name="Person", token=None):
@@ -49,52 +46,45 @@ def _init(client, user_id, email, name="Person", token=None):
     )
 
 
-def test_unauthenticated_call_cannot_repoint_existing_account(client):
-    victim_id = str(uuid.uuid4())
-    assert _init(client, victim_id, "victim@example.com", "Victim").status_code == 200
+def test_unauthenticated_initialize_is_refused_and_creates_nothing(client):
+    from app.db.database import SessionLocal
+    from app.db.models import User
 
-    attacker_id = str(uuid.uuid4())
-    response = _init(client, attacker_id, "victim@example.com", "Attacker")
-    assert response.status_code == 409
+    response = _init(client, str(uuid.uuid4()), "nobody@example.com")
+    assert response.status_code == 401
+    with SessionLocal() as db:
+        assert db.query(User).count() == 0
 
-    # The victim's account still answers to the victim's id.
-    token = _token(victim_id, "victim@example.com")
-    me = client.get("/api/users/me", headers={"Authorization": f"Bearer {token}"})
-    assert me.status_code == 200
-    assert me.json()["name"] == "Victim"
+
+def test_initialize_returns_the_signed_in_account(client):
+    session = _signup(client, "owner@example.com", "Owner")
+    user_id = session["user"]["id"]
+    response = _init(client, user_id, "owner@example.com", token=session["accessToken"])
+    assert response.status_code == 200
+    assert response.json()["id"] == user_id
 
 
 def test_token_for_other_identity_is_rejected(client):
-    victim_id = str(uuid.uuid4())
-    attacker_id = str(uuid.uuid4())
-    token = _token(attacker_id, "attacker@example.com")
-    response = _init(client, victim_id, "victim2@example.com", token=token)
+    victim = _signup(client, "victim@example.com", "Victim")
+    attacker = _signup(client, "attacker@example.com", "Attacker")
+    response = _init(client, victim["user"]["id"], "victim@example.com", token=attacker["accessToken"])
     assert response.status_code == 403
 
 
-def test_token_with_wrong_email_cannot_migrate(client):
-    original_id = str(uuid.uuid4())
-    assert _init(client, original_id, "real@example.com").status_code == 200
-    attacker_id = str(uuid.uuid4())
-    token = _token(attacker_id, "attacker@example.com")
-    response = _init(client, attacker_id, "real@example.com", token=token)
-    assert response.status_code == 409
+def test_initialize_never_creates_an_account(client):
+    from app.utils.auth import create_access_token
 
-
-def test_verified_owner_can_migrate_after_resignup(client):
-    old_id = str(uuid.uuid4())
-    assert _init(client, old_id, "owner@example.com", "Owner").status_code == 200
-    new_id = str(uuid.uuid4())
-    token = _token(new_id, "owner@example.com")
-    response = _init(client, new_id, "owner@example.com", "Owner", token=token)
-    assert response.status_code == 200
-    assert response.json()["id"] == new_id
+    stray_id = str(uuid.uuid4())
+    token, _ = create_access_token(stray_id, "stray@example.com")
+    response = _init(client, stray_id, "stray@example.com", token=token)
+    assert response.status_code == 404
 
 
 def test_other_users_profiles_are_private(client):
-    a_id, b_id = str(uuid.uuid4()), str(uuid.uuid4())
-    _init(client, a_id, "a@example.com")
-    _init(client, b_id, "b@example.com")
-    token = _token(a_id, "a@example.com")
-    response = client.get(f"/api/users/{b_id}", headers={"Authorization": f"Bearer {token}"})
+    a = _signup(client, "a@example.com")
+    b = _signup(client, "b@example.com")
+    response = client.get(
+        f"/api/users/{b['user']['id']}",
+        headers={"Authorization": f"Bearer {a['accessToken']}"},
+    )
     assert response.status_code == 404

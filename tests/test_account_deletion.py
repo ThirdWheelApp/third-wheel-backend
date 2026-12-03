@@ -1,11 +1,9 @@
 """Account deletion removes the person's data and keeps their partner's private history."""
 
 import os
-import time
 import uuid
 
 import pytest
-from jose import jwt
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
 
@@ -23,8 +21,6 @@ def client(monkeypatch):
     from app.db.database import Base, engine
     from app.main import app
 
-    # Never call a real Supabase project from tests.
-    monkeypatch.setattr(settings, "SUPABASE_SERVICE_ROLE_KEY", None)
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
     with TestClient(app) as test_client:
@@ -33,14 +29,9 @@ def client(monkeypatch):
 
 
 def _auth(user_id: str, email: str) -> dict:
-    from app.config.settings import settings
+    from app.utils.auth import create_access_token
 
-    now = int(time.time())
-    token = jwt.encode(
-        {"sub": user_id, "email": email, "aud": "authenticated", "iat": now, "exp": now + 3600},
-        settings.SUPABASE_JWT_SECRET,
-        algorithm="HS256",
-    )
+    token, _ = create_access_token(user_id, email)
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -122,7 +113,7 @@ def test_delete_account_removes_own_data_and_keeps_partner_private_history(clien
     assert response.status_code == 200
     body = response.json()
     assert body["deleted"] is True
-    assert body["signInRemoved"] is False  # no admin key in tests
+    assert body["signInRemoved"] is True  # the password lived in the deleted row
 
     with SessionLocal() as db:
         assert db.get(User, uuid.UUID(ids["alex"])) is None

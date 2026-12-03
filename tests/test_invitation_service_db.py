@@ -118,22 +118,16 @@ def test_no_email_invite_flow_through_api(db_session):
     from app.main import app
     from app.utils.auth import get_current_user
 
-    inviter_id = uuid.uuid4()
-    partner_id = uuid.uuid4()
-
     # Keep the API on the isolated test database, not the developer's.
     app.dependency_overrides[get_db] = lambda: db_session
     client = TestClient(app)
     try:
         response = client.post(
-            "/api/users/initialize",
-            json={
-                "supabaseUserId": str(inviter_id),
-                "email": "alex-api@example.com",
-                "name": "Alex API",
-            },
+            "/api/auth/signup",
+            json={"email": "alex-api@example.com", "password": "alex-pass-1", "name": "Alex API"},
         )
         assert response.status_code == 200, response.text
+        inviter_id = uuid.UUID(response.json()["user"]["id"])
 
         invite_response = client.post(
             "/api/users/invite-partner",
@@ -165,14 +159,11 @@ def test_no_email_invite_flow_through_api(db_session):
         assert inviter_groups.json()[0]["partner2Id"] is None
 
         response = client.post(
-            "/api/users/initialize",
-            json={
-                "supabaseUserId": str(partner_id),
-                "email": "jordan-api@example.com",
-                "name": "Jordan API",
-            },
+            "/api/auth/signup",
+            json={"email": "jordan-api@example.com", "password": "jordan-pass-1", "name": "Jordan API"},
         )
         assert response.status_code == 200, response.text
+        partner_id = uuid.UUID(response.json()["user"]["id"])
 
         app.dependency_overrides[get_current_user] = lambda: str(partner_id)
         accept_response = client.post(

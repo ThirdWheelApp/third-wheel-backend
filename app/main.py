@@ -29,6 +29,7 @@ import time
 from app.config.settings import settings
 from app.db.database import engine, Base
 from app.api.routes import users, sessions, checkins, websocket, groups, notifications, tasks
+from app.api.routes import auth as auth_routes
 from app.utils.logger import get_logger
 from app.utils.serializers import convert_keys_to_camel
 
@@ -214,6 +215,15 @@ def run_schema_migrations():
         except Exception as e:
             logger.warning(f"Migration warning (user FK cascades): {e}")
             conn.rollback()
+
+        # Migration: password sign-in (accounts no longer live in Supabase).
+        try:
+            conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash VARCHAR(255)"))
+            conn.commit()
+            logger.info("Migration: users.password_hash ready")
+        except Exception as e:
+            conn.rollback()
+            logger.warning(f"Migration users.password_hash skipped: {e}")
 
         # Migration: Support pending relationship invites before partner signup.
         try:
@@ -452,6 +462,12 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 
 # Register API routes
+app.include_router(
+    auth_routes.router,
+    prefix="/api/auth",
+    tags=["auth"]
+)
+
 app.include_router(
     users.router,
     prefix="/api/users",

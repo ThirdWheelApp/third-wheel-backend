@@ -34,18 +34,18 @@ class User(Base):
     """
     User account model.
 
-    Represents an individual user of the platform.
-    Uses Supabase user ID as primary key for seamless auth integration.
-
-    The id field is the Supabase auth user UUID, not auto-generated.
-    This ensures JWT token's 'sub' field matches our primary key.
+    Represents an individual user of the platform. Accounts are created by
+    /api/auth/signup and the id is the access token's 'sub'. Accounts made
+    before sign-in moved here keep their old (Supabase-issued) ids and have
+    no password_hash until they set one.
     """
     __tablename__ = "users"
 
-    # Primary key is the Supabase user ID (from JWT token's 'sub' field)
     id = Column(UUID(as_uuid=True), primary_key=True)
     email = Column(String(255), unique=True, nullable=False, index=True)
     name = Column(String(255), nullable=False)
+    # scrypt hash (see app/services/auth_service.py); never the password itself.
+    password_hash = Column(String(255), nullable=True)
 
     created_at = Column(DateTime, default=func.now(), nullable=False)
     updated_at = Column(DateTime, default=func.now(), onupdate=func.now(), nullable=False)
@@ -54,6 +54,27 @@ class User(Base):
     # Note: These are for ORM convenience, not actual foreign keys
     created_sessions = relationship("Session", foreign_keys="[Session.created_by]", back_populates="creator")
     check_ins = relationship("CheckIn", foreign_keys="[CheckIn.assigned_to]", back_populates="assigned_user")
+
+
+class AuthRefreshToken(Base):
+    """
+    A refresh token for staying signed in. Only its SHA-256 hash is stored.
+    Each use replaces it with a new one (rotation); signing out revokes it.
+    """
+    __tablename__ = "auth_refresh_tokens"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE", onupdate="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    token_hash = Column(String(64), unique=True, nullable=False, index=True)
+    created_at = Column(DateTime, default=func.now(), nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    revoked_at = Column(DateTime, nullable=True)
+    replaced_by = Column(UUID(as_uuid=True), nullable=True)
 
 
 class Group(Base):
