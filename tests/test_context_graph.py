@@ -215,7 +215,8 @@ def test_dates_settle_on_the_right_year_and_week():
     assert settle_date(datetime(2025, 11, 1), "on november 1st anita criticized my cooking", today) == datetime(2026, 11, 1)
     assert settle_date(datetime(2026, 3, 14), "lena's birthday is march 14", today) == datetime(2027, 3, 14)
     assert settle_date(datetime(2026, 12, 6), "at sunday dinner he actually said it", today) == datetime(2026, 11, 29)
-    assert settle_date(datetime(2026, 12, 4), "i'm going to talk to dev on thursday", today) == datetime(2026, 12, 4)
+    assert settle_date(datetime(2026, 12, 10), "i'm going to talk to dev on thursday", today) == datetime(2026, 12, 10)
+    assert settle_date(datetime(2026, 12, 8), "i'm going to talk to dev on thursday", today) == datetime(2026, 12, 10)
     assert settle_date(None, "anything", today) is None
 
 
