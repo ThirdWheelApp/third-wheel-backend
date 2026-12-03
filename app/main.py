@@ -14,8 +14,10 @@ Key Features:
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.routing import APIRoute
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 from contextlib import asynccontextmanager
@@ -23,6 +25,7 @@ from datetime import datetime, timezone
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 
@@ -84,6 +87,47 @@ class WebSocketLoggingMiddleware:
             logger.info(f">>> WEBSOCKET CONNECT: {scope.get('path', 'unknown')}")
 
         await self.app(scope, receive, send)
+
+
+class BasePathMiddleware:
+    """
+    Serve every route under BASE_PATH as well: a shared tunnel forwards
+    https://host/thirdwheel/api/... unchanged. The path is kept and root_path
+    set, so routing strips the prefix and redirects keep it. Requests without
+    the prefix still work (local health checks).
+    """
+
+    def __init__(self, app: ASGIApp, base_path: str = ""):
+        self.app = app
+        self.base = (base_path or "").rstrip("/")
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if self.base and scope["type"] in ("http", "websocket"):
+            path = scope.get("path", "")
+            if path == self.base and scope["type"] == "http":
+                query = scope.get("query_string", b"").decode("latin-1")
+                target = self.base + "/" + (f"?{query}" if query else "")
+                await RedirectResponse(target, status_code=308)(scope, receive, send)
+                return
+            if path.startswith(self.base + "/"):
+                scope = dict(scope, root_path=self.base)
+        await self.app(scope, receive, send)
+
+
+class WebApp(StaticFiles):
+    """
+    The built web app. A path that isn't a file gets the app's page (its own
+    screens), except API and WebSocket paths, which keep their 404.
+    """
+
+    async def get_response(self, path: str, scope: Scope):
+        try:
+            return await super().get_response(path, scope)
+        except StarletteHTTPException as exc:
+            last = path.rsplit("/", 1)[-1]
+            if exc.status_code == 404 and not path.startswith(("api", "ws")) and "." not in last:
+                return await super().get_response("index.html", scope)
+            raise
 
 
 class CamelCaseMiddleware(BaseHTTPMiddleware):
@@ -438,8 +482,14 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
 app.add_middleware(RequestLoggingMiddleware)
 
 # Add WebSocket logging middleware (ASGI-level, catches websocket scopes that
-# BaseHTTPMiddleware misses). This runs outermost on the middleware stack.
+# BaseHTTPMiddleware misses).
 app.add_middleware(WebSocketLoggingMiddleware)
+
+# Outermost: requests under BASE_PATH (e.g. /thirdwheel) reach the same routes.
+app.add_middleware(BasePathMiddleware, base_path=settings.BASE_PATH)
+
+_WEB_INDEX = os.path.join(settings.WEB_DIST_DIR, "index.html") if settings.WEB_DIST_DIR else ""
+SERVE_WEB = bool(_WEB_INDEX) and os.path.isfile(_WEB_INDEX)
 
 
 # Add validation exception handler for debugging
@@ -520,7 +570,9 @@ app.include_router(
 
 @app.get("/")
 async def root():
-    """Health check endpoint."""
+    """The web app when one is configured; otherwise a health check."""
+    if SERVE_WEB:
+        return FileResponse(_WEB_INDEX, headers={"Cache-Control": "no-cache"})
     return {
         "status": "healthy",
         "service": "third-wheel-api",
@@ -627,9 +679,13 @@ async def auth_callback():
     """
 
 
+# Last, so every API route above wins: the web app's files and screens.
+if SERVE_WEB:
+    app.mount("/", WebApp(directory=settings.WEB_DIST_DIR, html=True), name="web")
+
+
 if __name__ == "__main__":
     import uvicorn
-    import os
 
     # Use PORT from environment (Railway provides this) or default to 8000
     port = int(os.getenv("PORT", 8000))

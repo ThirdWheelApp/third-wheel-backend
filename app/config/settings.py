@@ -199,6 +199,12 @@ class Settings(BaseSettings):
     # Railway provides PORT env var dynamically
     PORT: int = int(os.getenv("PORT", 8000))
     ENVIRONMENT: str = "development"
+    # Serve under a path prefix too, e.g. "/thirdwheel" when a shared tunnel
+    # forwards https://host/thirdwheel/... unchanged. Routes still answer
+    # without it (local health checks).
+    BASE_PATH: str = ""
+    # A built web app (Expo web export) to serve at "/" (optional).
+    WEB_DIST_DIR: Optional[str] = None
 
     # Comma-separated list of allowed CORS origins for production
     ALLOWED_ORIGINS: str = "http://localhost:3000,http://localhost:8081"
