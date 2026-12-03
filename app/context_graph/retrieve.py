@@ -213,9 +213,15 @@ def rank_facts(graph: Graph, query_text: str, now: datetime, facts: Optional[Lis
 # Selection and rendering
 # ---------------------------------------------------------------------------
 
-def _when(fact: GFact) -> str:
-    moment = fact.valid_from or fact.learned_at
+def _date(moment) -> str:
     return moment.strftime("%b %d, %Y").replace(" 0", " ") if moment else ""
+
+
+def _when(fact: GFact) -> str:
+    # When it happened, if they said; otherwise when it was learned (not the same thing).
+    if fact.valid_from:
+        return f"on {_date(fact.valid_from)}"
+    return f"noted {_date(fact.learned_at)}" if fact.learned_at else ""
 
 
 def _line(fact: GFact, owner_label: str = "") -> str:

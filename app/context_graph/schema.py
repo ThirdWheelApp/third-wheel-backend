@@ -135,6 +135,7 @@ _SHARED_RULES = """Updating what's already known (EXISTING facts are listed with
 - op "retract": they said a known fact is wrong ("I never said that", "that's not right") (target_id).
 
 Every fact:
+- kind: "background" for ongoing facts about their life (job, where they live, routines, history); "event" only for something that happened at a particular time.
 - text: one self-contained sentence in the third person that names who it is about and keeps the specifics (names, dates, amounts, their words in quotes). "Priya felt unseen when Dev kept eating while his mother said 'Priya is too busy for us again' at Sunday dinner" — not "Priya has family issues".
 - entities: refs or ids of the people, pets, places and topics it involves.
 - evidence_quote: copy, word for word, the part of the person's own message that supports it (5 to 30 words), and its message number in evidence_seq. Never quote Thirdwheel. No quote, no fact.
