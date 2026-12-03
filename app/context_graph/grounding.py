@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Iterable, List, Optional, Sequence, Set, Tuple
 
 # Relationship words, grouped so that "mom" supports "mother" and "twins" supports "daughter".
@@ -406,3 +407,55 @@ RECALL_QUESTION = re.compile(
     r"when(?:'s|’s| is| was| did)\b[^.?!]{0,40}\bagain\b)",
     re.I,
 )
+
+
+# ---------------------------------------------------------------------------
+# Which year, which week
+# ---------------------------------------------------------------------------
+
+_PAST = re.compile(
+    r"\b(?:said|did|was|were|had|went|got|told|asked|happened|came|made|saw|felt|cried|yelled|called|texted|ate|"
+    r"left|brought|criticized|criticised|defended|ignored|missed|forgot|last|ago|yesterday)\b",
+    re.I,
+)
+_FUTURE = re.compile(
+    r"\b(?:will|going to|gonna|plan|planning|next|coming|tomorrow|tonight|later|want to|hope to|need to|have to)\b|'ll\b",
+    re.I,
+)
+_WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+
+def settle_date(when, said: str, today):
+    """
+    The model resolves "november 1st" or "at sunday dinner" against today's
+    date and sometimes picks the wrong year or week (testing: the Diwali party
+    "on november 1st" filed under last year; "at sunday dinner he said ..."
+    under next Sunday). A month and day without a year means the nearest one
+    (the last one if the message tells it in the past, the next one if it's a
+    plan); a weekday told in the past means the last one, a plan the next.
+    """
+    if when is None:
+        return None
+    text = said or ""
+    past, future = bool(_PAST.search(text)), bool(_FUTURE.search(text))
+    if (when.month, when.day) in dates_in(text) and not re.search(r"\b(?:19|20)\d\d\b", text):
+        options = []
+        for year in (today.year - 1, today.year, today.year + 1):
+            try:
+                options.append(when.replace(year=year))
+            except ValueError:  # February 29
+                continue
+        if past and not future:
+            options = [o for o in options if o <= today] or options
+        elif future and not past:
+            options = [o for o in options if o >= today.replace(hour=0, minute=0, second=0, microsecond=0)] or options
+        return min(options, key=lambda o: abs((o - today).total_seconds()))
+    named = [i for i, day in enumerate(_WEEKDAYS) if re.search(rf"\b{day}s?\b", text, re.I)]
+    if when.weekday() in named:
+        if past and not future:
+            while when > today:
+                when = when - timedelta(days=7)
+        elif future and not past:
+            while when.date() < today.date():
+                when = when + timedelta(days=7)
+    return when

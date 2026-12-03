@@ -117,6 +117,11 @@ async def _update_context_graph(db: DBSession, session: SessionModel) -> None:
             db.commit()
             return
         await context_graph.extract_session(db, session, final=True)
+        if session.type != "joint" and session.participants and context_graph.enabled():
+            # Tidy up after the session: retire what's no longer true, merge what's said twice.
+            from app.context_graph.consolidate import consolidate_session
+
+            await consolidate_session(db, session.participants[0], session.id)
     except Exception:  # noqa: BLE001
         logger.exception("context_graph_final_extraction_failed session=%s", session.id)
         db.rollback()

@@ -51,6 +51,10 @@ Each person's graph is small, so retrieval runs in process.
 - **Pinned:** boundaries, safety, goals, commitments, items to raise, and anything dated within the last week or next two weeks (MIRA OS and Mosaic do the same).
 - **Bounded:** a character budget keeps it small (5,600 characters private, 3,200 joint).
 
+**After each private session, the graph is tidied** (`consolidate.py`, after Letta's sleep-time agents and A-MEM's memory evolution). Extraction sees one part of a conversation and a slice of the graph, so in live testing "Priya works nights" stayed next to "Priya switched to day shifts", "Tasha, who is a lawyer" next to the correction, and the same fact appeared in two wordings. The session's facts are shown next to older facts that share their people or words; the model picks which older facts are no longer true and which repeat, and code applies it: superseded (kept as history with an end date) or merged (mentions, evidence and sources combined). Code refuses anything that would change who may see something: different visibility or sensitivity is never merged, protected safety history is never retired, and only something said later can replace something said earlier.
+
+**Dates are settled in code.** A date is kept only when the person's words give a time ("being told today" is not a date). A month and day without a year means the nearest one (the last one when it's told in the past, the next when it's a plan), and a weekday told in the past means the last one: testing found the Diwali party "on November 1st" filed under the previous year and "at Sunday dinner he said…" under the coming Sunday.
+
 **Long sessions are captured as they happen.** Extraction runs in the background every 6 new messages, and at the end. When a session gets long, the guide gets "From earlier in this conversation (it may no longer be in view)", built from facts learned in this session. This is how early details survive the 16k window and the 140-message transcript cap.
 
 **The person stays in control.** Settings → What Thirdwheel remembers lets them:

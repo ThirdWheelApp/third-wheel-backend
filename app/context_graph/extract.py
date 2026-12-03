@@ -570,6 +570,7 @@ def _apply(merger: "_Merger", payload: Dict[str, Any], ctx: _ChunkContext) -> No
         valid_from = _parse_date(str(item.get("valid_from") or ""))
         if valid_from and not grounding.says_when(line.text):
             valid_from = None  # they didn't say when; being told today isn't when it happened
+        valid_from = grounding.settle_date(valid_from, line.text, merger.now)
         entity_ids = merger.entity_ids_for(item.get("entities") or [])
 
         about_user_id = None

@@ -199,6 +199,17 @@ def test_dates_need_a_time_in_their_words_and_recall_questions_are_not_facts():
     assert not grounding.RECALL_QUESTION.search("do you think dev will leave me?")
 
 
+def test_dates_settle_on_the_right_year_and_week():
+    from app.context_graph.grounding import settle_date
+
+    today = datetime(2026, 12, 3, 12)
+    assert settle_date(datetime(2025, 11, 1), "on november 1st anita criticized my cooking", today) == datetime(2026, 11, 1)
+    assert settle_date(datetime(2026, 3, 14), "lena's birthday is march 14", today) == datetime(2027, 3, 14)
+    assert settle_date(datetime(2026, 12, 6), "at sunday dinner he actually said it", today) == datetime(2026, 11, 29)
+    assert settle_date(datetime(2026, 12, 4), "i'm going to talk to dev on thursday", today) == datetime(2026, 12, 4)
+    assert settle_date(None, "anything", today) is None
+
+
 def test_commentary_and_quote_debris_are_cleaned():
     from app.context_graph import grounding
 
@@ -254,9 +265,10 @@ def couple():
     Base.metadata.drop_all(bind=engine)
 
 
-def _scripted(monkeypatch, payloads, pick=None):
-    """Scripted model: extraction answers in order; `pick(listing)` chooses notes to forget."""
-    from app.context_graph import extract, forget
+def _scripted(monkeypatch, payloads, pick=None, tidy=None):
+    """Scripted model: extraction answers in order; `pick(listing)` chooses notes to forget;
+    `tidy(listing)` answers the end-of-session consolidation."""
+    from app.context_graph import consolidate, extract, forget
     from app.llm import LLMResult
 
     calls = []
@@ -265,6 +277,8 @@ def _scripted(monkeypatch, payloads, pick=None):
         calls.append(kwargs)
         if kwargs.get("purpose") == "context_graph_forget":
             payload = {"forget": pick(kwargs["messages"][0]["content"]) if pick else []}
+        elif kwargs.get("purpose") == "context_graph_consolidate":
+            payload = tidy(kwargs["messages"][0]["content"]) if tidy else {"replaced": [], "same": []}
         else:
             payload = payloads.pop(0) if payloads else {"entities": [], "facts": [], "links": []}
         return payload, LLMResult(text="{}", model="fake", purpose=kwargs.get("purpose", ""), latency_ms=1,
@@ -272,6 +286,7 @@ def _scripted(monkeypatch, payloads, pick=None):
 
     monkeypatch.setattr(extract, "complete_json", fake)
     monkeypatch.setattr(forget, "complete_json", fake)
+    monkeypatch.setattr(consolidate, "complete_json", fake)
     return calls
 
 
@@ -840,3 +855,54 @@ def test_forgetting_a_topic_removes_it_however_it_was_worded(monkeypatch, couple
     assert profile["people"] == [{"name": "Meera", "relation": "Sister", "note": ""}]
     assert episodes == 1
     assert sum(c.get("purpose") == "context_graph_forget" for c in calls) == 1
+
+
+@db_required
+def test_after_a_session_what_changed_is_retired_and_what_repeats_is_merged(monkeypatch, couple):
+    import re as _re
+    from datetime import datetime as _dt
+
+    from app.context_graph.consolidate import consolidate_session
+    from app.db.database import SessionLocal
+    from app.db.models import ContextFact
+
+    now, earlier = str(couple["session"]), "an-earlier-session"
+    rows = {
+        "nights": ("Priya works nights as a hospital pharmacist.", earlier, S.PRIVATE, "none"),
+        "lawyer": ("Priya's best friend Tasha is a lawyer.", earlier, S.PRIVATE, "none"),
+        "shoved": ("Dev shoved Priya into the counter.", earlier, S.PROTECTED, "safety"),
+        "days": ("Priya switched to day shifts as a hospital pharmacist.", now, S.PRIVATE, "none"),
+        "days2": ("Priya works day shifts now.", now, S.PRIVATE, "none"),
+        "nurse": ("Tasha is a nurse, not a lawyer.", now, S.PRIVATE, "none"),
+        "safe": ("Priya feels safer at home lately.", now, S.PRIVATE, "none"),
+    }
+    ids = {}
+    with SessionLocal() as db:
+        for n, (key, (text, sid, visibility, sensitivity)) in enumerate(rows.items()):
+            fid = uuid.uuid4()
+            ids[key] = fid
+            db.add(ContextFact(id=fid, scope=S.SCOPE_USER, owner_user_id=couple["priya"], kind="background",
+                               text=text, entity_ids=[], visibility=visibility, sensitivity=sensitivity,
+                               status=S.ACTIVE, source_session_ids=[sid], evidence=[], mention_count=1,
+                               created_at=_dt(2026, 12, 1 + (sid == now), 9, n)))
+        db.commit()
+
+    def tidy(listing):
+        num = {text: int(n) for n, text in _re.findall(r"^(\d+)\. (?:NEW )?\(\w+\) (.*)$", listing, _re.M)}
+        n = {key: num[text] for key, (text, *_rest) in rows.items() if text in num}
+        return {"replaced": [{"old": n["nights"], "new": n["days"]}, {"old": n["lawyer"], "new": n["nurse"]},
+                             {"old": n["shoved"], "new": n["safe"]},   # safety history is never retired
+                             {"old": n["days"], "new": n["nights"]},   # the older can't replace the newer
+                             {"old": 99, "new": 1}],
+                "same": [[n["days"], n["days2"]]]}
+
+    _scripted(monkeypatch, [], tidy=tidy)
+    with SessionLocal() as db:
+        result = asyncio.run(consolidate_session(db, couple["priya"], couple["session"]))
+        status = {key: (db.get(ContextFact, fid).status if db.get(ContextFact, fid) else "merged") for key, fid in ids.items()}
+        days = db.get(ContextFact, ids["days"])
+        assert status == {"nights": S.SUPERSEDED, "lawyer": S.SUPERSEDED, "shoved": S.ACTIVE, "days": S.ACTIVE,
+                          "days2": "merged", "nurse": S.ACTIVE, "safe": S.ACTIVE}
+        assert db.get(ContextFact, ids["nights"]).superseded_by == ids["days"]
+        assert days.mention_count == 2
+    assert result == {"replaced": 2, "merged": 1}
