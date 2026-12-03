@@ -547,10 +547,12 @@ def settle_date(when, said: str, today):
             options = [o for o in options if o >= today.replace(hour=0, minute=0, second=0, microsecond=0)] or options
         return min(options, key=lambda o: abs((o - today).total_seconds()))
     named = [i for i, day in enumerate(_WEEKDAYS) if re.search(rf"\b{day}s?\b", text, re.I)]
-    if len(named) == 1 and when.weekday() != named[0]:
-        # "on thursday" filed under a Tuesday: move to that weekday, the next one for a plan.
-        ahead = (named[0] - when.weekday()) % 7
-        when = when + timedelta(days=ahead) if ahead <= 3 or (future and not past) else when - timedelta(days=7 - ahead)
+    if named and when.weekday() not in named:
+        # "on thursday" filed under a Tuesday ("on thursday, before sunday's dinner" under a
+        # Wednesday): move to the nearest weekday they named, forward for a plan.
+        ahead = min((day - when.weekday()) % 7 for day in named)
+        back = min((when.weekday() - day) % 7 for day in named)
+        when = when + timedelta(days=ahead) if ahead <= back or (future and not past) else when - timedelta(days=back)
     if when.weekday() in named:
         if past and not future:
             while when > today:

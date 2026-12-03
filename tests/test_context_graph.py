@@ -232,6 +232,9 @@ def test_a_day_said_relative_to_today_is_counted_from_today():
     assert settle_date(datetime(2026, 12, 3), "going to call gus first thing tomorrow", today) == datetime(2026, 12, 4)
     assert settle_date(datetime(2026, 12, 2), "so i think i want to tell lena on saturday after the kids' game", today) == datetime(2026, 12, 5)
     assert settle_date(datetime(2026, 11, 1), "she called me two days ago", today) == datetime(2026, 12, 1)
+    # Two weekdays named: the model's day, moved onto the nearest one (a replay filed this on a Wednesday).
+    assert settle_date(datetime(2026, 12, 9), "i'm going to talk to dev on thursday, before sunday's dinner",
+                       today) == datetime(2026, 12, 10)
     # Recurring, or a coarser time: the model's reading stands.
     assert settle_date(datetime(2026, 11, 8), "we go every sunday", today) == datetime(2026, 11, 8)
     assert settle_date(datetime(2026, 8, 1), "it started in august when my hours got cut", today) == datetime(2026, 8, 1)
