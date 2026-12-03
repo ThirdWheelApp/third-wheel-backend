@@ -41,8 +41,8 @@ BACKEND = Path(__file__).resolve().parents[1]
 #   EVAL_LLM_MODEL     model name
 #   EVAL_LLM_KEY       API key, or EVAL_LLM_KEY_FILE: a file containing it
 #                      (a line "export ...KEY='...'" or just the key)
-DGX_URL = os.environ.get("EVAL_LLM_URL", "")
-DGX_MODEL = os.environ.get("EVAL_LLM_MODEL", "qwen3.6:35b-a3b-bf16")
+EVAL_URL = os.environ.get("EVAL_LLM_URL", "")
+EVAL_MODEL = os.environ.get("EVAL_LLM_MODEL", "qwen3.6:35b-a3b-bf16")
 
 
 def _dotenv() -> Dict[str, str]:
@@ -61,24 +61,24 @@ def use_database(name: str) -> None:
     os.environ["DATABASE_URL"] = head.rsplit("/", 1)[0] + "/" + name + ("?" + query if query else "")
 
 
-def _dgx_key() -> str:
+def _eval_key() -> str:
     if os.environ.get("EVAL_LLM_KEY"):
         return os.environ["EVAL_LLM_KEY"]
     path = os.environ.get("EVAL_LLM_KEY_FILE")
-    if not path or not DGX_URL:
+    if not path or not EVAL_URL:
         raise SystemExit("Set EVAL_LLM_URL and EVAL_LLM_KEY (or EVAL_LLM_KEY_FILE)")
     text = open(path).read()
     match = re.search(r"export \w*KEY=['\"]([^'\"]+)['\"]", text)
     return match.group(1) if match else text.strip()
 
 
-_DGX_LIMIT = asyncio.Semaphore(2)
+_EVAL_LIMIT = asyncio.Semaphore(2)
 
 
-async def dgx_json(client: httpx.AsyncClient, system: str, user: str, schema: Dict[str, Any],
+async def eval_json(client: httpx.AsyncClient, system: str, user: str, schema: Dict[str, Any],
                    max_tokens: int = 3000, attempts: int = 3) -> Dict[str, Any]:
     body = {
-        "model": DGX_MODEL,
+        "model": EVAL_MODEL,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "max_tokens": max_tokens,
         "reasoning_effort": "none",
@@ -87,8 +87,8 @@ async def dgx_json(client: httpx.AsyncClient, system: str, user: str, schema: Di
     last = None
     for attempt in range(attempts):
         try:
-            async with _DGX_LIMIT:
-                response = await client.post(DGX_URL, json=body, headers={"Authorization": f"Bearer {_dgx_key()}"},
+            async with _EVAL_LIMIT:
+                response = await client.post(EVAL_URL, json=body, headers={"Authorization": f"Bearer {_eval_key()}"},
                                              timeout=300)
             response.raise_for_status()
             text = response.json()["choices"][0]["message"]["content"]
@@ -96,7 +96,7 @@ async def dgx_json(client: httpx.AsyncClient, system: str, user: str, schema: Di
         except Exception as exc:  # noqa: BLE001
             last = exc
             await asyncio.sleep(5 * (attempt + 1))
-    raise RuntimeError(f"DGX call failed: {type(last).__name__}")
+    raise RuntimeError(f"Eval model call failed: {type(last).__name__}")
 
 
 def _save(path: Path, data: Any) -> None:
@@ -149,7 +149,7 @@ Write exactly {n} more consecutive messages that {persona['name']} sends to the 
 The other messages carry the conversation: reactions, feelings, everyday details and answers to the coach's imagined follow-up questions, as if the coach replied briefly in between. Add no new names, numbers, dates or life facts beyond the description above. Style: lowercase texting, mostly 1 to 3 sentences, varied, natural. Never mention AI, tests or scripts.
 
 Return {{"messages": [ ...exactly {n} strings... ]}}."""
-    payload = await dgx_json(client, GEN_SYSTEM, user, GEN_SCHEMA)
+    payload = await eval_json(client, GEN_SYSTEM, user, GEN_SCHEMA)
     messages = [m.strip() for m in payload.get("messages") or [] if isinstance(m, str) and m.strip()][:n]
     for i, beat in enumerate(beats):
         if not _beat_present(beat, messages):
@@ -300,7 +300,7 @@ async def judge(client, probe: Dict[str, Any], reply: Optional[str]) -> Dict[str
     user = (f"Question kind: {probe['kind']}\nQuestion: {probe['q']}\nExpected answer: {probe['expect']}\n\n"
             f"Coach's reply:\n{reply}")
     try:
-        return await dgx_json(client, JUDGE_SYSTEM, user, JUDGE_SCHEMA, max_tokens=400)
+        return await eval_json(client, JUDGE_SYSTEM, user, JUDGE_SCHEMA, max_tokens=400)
     except RuntimeError as exc:
         return {"verdict": "unjudged", "reason": str(exc)}
 
