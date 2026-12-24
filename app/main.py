@@ -122,12 +122,21 @@ class WebApp(StaticFiles):
 
     async def get_response(self, path: str, scope: Scope):
         try:
-            return await super().get_response(path, scope)
+            response = await super().get_response(path, scope)
         except StarletteHTTPException as exc:
-            last = path.rsplit("/", 1)[-1]
-            if exc.status_code == 404 and not path.startswith(("api", "ws")) and "." not in last:
-                return await super().get_response("index.html", scope)
-            raise
+            # Only client-side routes fall back. A missing asset must stay a 404.
+            if exc.status_code != 404 or path.split("/", 1)[0] in {"api", "ws"} or "." in path.rsplit("/", 1)[-1]:
+                raise
+            path = "index.html"
+            response = await super().get_response(path, scope)
+
+        if path.endswith(".webmanifest"):
+            response.headers["Content-Type"] = "application/manifest+json"
+        if path in {".", "", "index.html", "sw.js"}:
+            response.headers["Cache-Control"] = "no-cache"
+        elif re.fullmatch(r"_expo/static/.+-[a-f0-9]{8,}\.[^/]+", path):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
 
 
 class CamelCaseMiddleware(BaseHTTPMiddleware):

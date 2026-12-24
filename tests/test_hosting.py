@@ -65,3 +65,52 @@ def test_the_web_app_serves_its_files_and_screens_but_not_unknown_api_paths(tmp_
     assert client.get("/thirdwheel/api/nothing-here").status_code == 404
     # Routes still win over the web app.
     assert client.get("/thirdwheel/health").json() == {"ok": True}
+
+
+def test_home_screen_manifest_keeps_its_json_keys(tmp_path):
+    (tmp_path / "manifest.webmanifest").write_text('{"start_url":"/","short_name":"Thirdwheel"}')
+    client = TestClient(_app(tmp_path))
+    response = client.get("/manifest.webmanifest")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/manifest+json"
+    assert response.json() == {"start_url": "/", "short_name": "Thirdwheel"}
+
+
+def test_worker_and_every_app_entry_revalidate(tmp_path):
+    (tmp_path / "index.html").write_text("<html>Thirdwheel</html>")
+    (tmp_path / "sw.js").write_text("self.skipWaiting()")
+    client = TestClient(_app(tmp_path))
+    for path in ("/", "/index.html", "/thirdwheel/onboarding?mode=invite", "/sw.js"):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.text.startswith("self" if path == "/sw.js" else "<html>")
+        assert response.headers["cache-control"] == "no-cache"
+        unchanged = client.get(path, headers={"If-None-Match": response.headers["etag"]})
+        assert unchanged.status_code == 304
+        assert unchanged.headers["cache-control"] == "no-cache"
+
+
+def test_only_hashed_expo_files_are_immutable(tmp_path):
+    client = TestClient(_app(tmp_path))
+    for name in ("_expo/static/js/web/index-abcdef012345.js", "_expo/static/css/web-01234567.css",
+                 "_expo/static/app.js", "icon-512.png", "other-abcdef012345.js"):
+        file = tmp_path / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("asset")
+        response = client.get("/thirdwheel/" + name)
+        assert response.status_code == 200
+        if name.endswith((".js", ".css")) and name.startswith("_expo/") and "-" in name:
+            assert response.headers["cache-control"] == "public, max-age=31536000, immutable"
+        else:
+            assert "immutable" not in response.headers.get("cache-control", "")
+
+
+def test_missing_home_screen_files_never_return_the_app(tmp_path):
+    (tmp_path / "index.html").write_text("<html>Thirdwheel</html>")
+    client = TestClient(_app(tmp_path))
+    for name in ("sw.js", "manifest.webmanifest", "apple-touch-icon.png", "icon-192.png", "icon-512.png",
+                 "icon-maskable-512.png", "favicon.ico", "ws/missing", "api/missing"):
+        response = client.get("/" + name)
+        assert response.status_code == 404
+        assert "<html>" not in response.text
+    assert client.get("/apiary").text == "<html>Thirdwheel</html>"
