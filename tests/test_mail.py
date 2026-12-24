@@ -111,7 +111,9 @@ def test_cloudflare_transport_reads_tw_mail_answers(tmp_path):
             print("HTTP 200"); print(json.dumps({"success": True, "result": {"message_id": "abc"}}))
         elif args[0] == "confirm":
             if args[1] == "known@example.com":
-                print("HTTP 400"); print(json.dumps({"success": False, "errors": [{"code": 2032, "message": "Destination address already exists"}]})); sys.exit(2)
+                print("HTTP 400"); print(json.dumps({"success": False, "errors": [{"code": 1000, "message": "some other wording"}]})); sys.exit(2)
+            if args[1] == "later@example.com":
+                print("HTTP 503"); print(json.dumps({"success": False, "errors": []})); sys.exit(3)
             print("HTTP 200"); print(json.dumps({"success": True, "result": {"email": args[1], "verified": None}}))
         elif args[0] == "confirmed":
             page = int(args[1])
@@ -126,7 +128,8 @@ def test_cloudflare_transport_reads_tw_mail_answers(tmp_path):
     bad = transport.send(to="bad@example.com", subject="s", text="t", html_body=None)
     assert bad.outcome == "failed" and "10202" in bad.error
     assert transport.request_confirmation("someone@example.com") is True
-    assert transport.request_confirmation("known@example.com") is True
+    assert transport.request_confirmation("known@example.com") is True  # already on the list
+    assert transport.request_confirmation("later@example.com") is False  # Cloudflare busy: try again later
     confirmed = transport.confirmed_addresses()
     assert len(confirmed) == 53 and "p2-0@example.com" in confirmed and "pending@example.com" not in confirmed
 

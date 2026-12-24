@@ -148,12 +148,15 @@ class CloudflareTransport:
         return SendResult("retry", error=error)
 
     def request_confirmation(self, email: str) -> bool:
+        """True once Cloudflare has the address on its list (False: try again later)."""
         code, status, body = self._run(["confirm", email])
         if code == 0:
             return True
-        text = json.dumps(body.get("errors") or []).lower()
-        if any(word in text for word in ("exist", "duplicate", "already")):
-            return True  # already on the list: Cloudflare has asked them before
+        if code == 2:
+            # Refused, almost always because the address is already on the list (asked before and not
+            # confirmed yet): keep waiting for that confirmation rather than retrying the send.
+            logger.info("mail_confirmation_already_requested detail=%s", _error_text(status, body)[:160])
+            return True
         logger.warning("mail_confirmation_request_failed detail=%s", _error_text(status, body)[:160])
         return False
 
