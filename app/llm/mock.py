@@ -122,6 +122,39 @@ def _default_for(schema: Dict[str, Any]) -> Any:
     return ""
 
 
+_CHUNK_LINE = re.compile(r"^\[(\d+)\] ([^:\n]+): (.+)$", re.M)
+_STATED = (
+    (re.compile(r"\bI (?:really )?(prefer|like|love|enjoy)\b([^.!?\n]+)", re.I), "preference"),
+    (re.compile(r"\b(?:my goal is to|I want to|I'd like to|I would like to|I hope to)\b([^.!?\n]+)", re.I), "goal"),
+)
+
+
+def _demo_memory(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    One private fact for the first clear preference or goal the person states in the conversation part
+    of a private memory extraction, in the real extraction's shape; nothing otherwise. Lets demo mode
+    and the browser tests exercise the memory list, forgetting and privacy rules.
+    """
+    conversation = _last_user_text(messages).split("CONVERSATION (", 1)[-1]
+    for line in _CHUNK_LINE.finditer(conversation):
+        seq, speaker, text = int(line.group(1)), line.group(2), line.group(3)
+        if speaker == "Thirdwheel":
+            continue
+        for pattern, kind in _STATED:
+            found = pattern.search(text)
+            if not found:
+                continue
+            rest = found.group(found.lastindex).rstrip()
+            fact = f"{found.group(1).capitalize()}s{rest}." if kind == "preference" else f"Wants to{rest}."
+            return [{
+                "ref": "f1", "op": "add", "target_id": "", "kind": kind, "text": fact, "entities": [],
+                "importance": 3, "confidence": 0.9, "valid_from": "", "sensitivity": "none",
+                "evidence_quote": found.group(0).strip(), "evidence_seq": seq,
+                "share_consent_quote": "", "share_label": "",
+            }]
+    return []
+
+
 async def complete_json(
     *,
     purpose: str,
@@ -132,6 +165,9 @@ async def complete_json(
 ) -> tuple[Dict[str, Any], LLMResult]:
     await asyncio.sleep(0.02)
     payload = _default_for(schema)
+    fact_fields = schema.get("properties", {}).get("facts", {}).get("items", {}).get("properties", {})
+    if purpose == "context_graph_extract" and "share_consent_quote" in fact_fields:  # private graph only
+        payload["facts"] = _demo_memory(messages)
     latest = _last_user_text(messages).lower()
     if purpose == "safety_classifier" and any(k in latest for k in _CRISIS_KEYWORDS):
         payload.update({"risk_level": "high", "categories": ["suicide_self_harm"]})
