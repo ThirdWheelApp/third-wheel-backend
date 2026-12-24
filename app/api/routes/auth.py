@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.db.database import get_db
 from app.db.models import User
-from app.services import auth_service
+from app.services import auth_service, mail
 from app.services.invitation_service import normalize_email
 from app.utils.auth import get_current_user
 from app.utils.logger import get_logger
@@ -30,12 +30,15 @@ MAX_NAME_LENGTH = 100
 ALREADY_REGISTERED = "An account with this email is already registered. Please sign in instead."
 LEGACY_ACCOUNT = (
     "There's an account for this email from before Thirdwheel changed how sign-in works, and it "
-    "has private conversations in it, so it can't be reopened with a new password here. Please use "
-    "a different email for now."
+    "has private conversations in it. To reopen it, choose \"Forgot your password?\" on the sign-in "
+    "screen: we'll email you a code."
 )
 WRONG_CREDENTIALS = "That email and password don't match."
 TOO_MANY = "Too many attempts. Please wait a few minutes and try again."
 SIGN_IN_AGAIN = "Please sign in again."
+RESET_SENT = "If there's an account for that email, we've sent it a 6-digit code. It works for 30 minutes."
+RESET_BAD_CODE = "That code isn't right or has run out. Check the newest email from Thirdwheel, or ask for a new code."
+MAIL_UNAVAILABLE = "Thirdwheel can't send emails right now. Please try again later."
 
 
 class SignupRequest(BaseModel):
@@ -57,6 +60,17 @@ class RefreshRequest(BaseModel):
 class LogoutRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
     refresh_token: Optional[str] = Field(default=None, alias="refreshToken")
+
+
+class PasswordResetRequest(BaseModel):
+    email: str
+
+
+class PasswordResetConfirm(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+    email: str
+    code: str
+    new_password: str = Field(alias="newPassword")
 
 
 class ChangePasswordRequest(BaseModel):
@@ -179,3 +193,54 @@ async def change_password(
     user.password_hash = auth_service.hash_password(body.new_password)
     auth_service.revoke_all_sessions(db, user.id)
     return auth_service.issue_session(db, user)
+
+
+@router.post("/password-reset/request")
+async def request_password_reset(body: PasswordResetRequest, request: Request, db: Session = Depends(get_db)):
+    """
+    Emails a 6-digit code for choosing a new password. The answer is the same whether or not
+    the email has an account, so it can't be used to find out who uses Thirdwheel.
+    """
+    email = normalize_email(body.email or "")
+    if len(email) > 254 or not _EMAIL.match(email):
+        raise _bad_request("Enter a valid email address.")
+    if not mail.enabled():
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=MAIL_UNAVAILABLE)
+    # The throttle counts requests here, not failures: 3 per email and 10 per network every 15 minutes.
+    email_key, ip_key = f"reset-request:{email}", f"reset-request-ip:{_client_ip(request)}"
+    if auth_service.too_many_failures({email_key: 3, ip_key: 10}):
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=TOO_MANY)
+    auth_service.record_failure(email_key, ip_key)
+
+    user = auth_service.find_user_by_email(db, email)
+    if user is not None and auth_service.start_password_reset(db, user):
+        db.commit()
+        mail.wake()
+        logger.info("password_reset_code_queued")
+    return {"ok": True, "message": RESET_SENT}
+
+
+@router.post("/password-reset/confirm")
+async def confirm_password_reset(body: PasswordResetConfirm, request: Request, db: Session = Depends(get_db)):
+    """Checks the emailed code, sets the new password, signs out other devices and signs this one in."""
+    email = normalize_email(body.email or "")
+    code = "".join((body.code or "").split())
+    email_key, ip_key = f"reset-code:{email}", f"reset-code-ip:{_client_ip(request)}"
+    if auth_service.too_many_failures({email_key: 10, ip_key: 50}):
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=TOO_MANY)
+    problem = auth_service.password_problem(body.new_password)
+    if problem:
+        raise _bad_request(problem)
+
+    user = auth_service.find_user_by_email(db, email) if email else None
+    if user is None or not auth_service.use_password_reset_code(db, user, code):
+        auth_service.record_failure(email_key, ip_key)
+        db.commit()  # keeps the code's count of wrong tries
+        raise _bad_request(RESET_BAD_CODE)
+
+    user.password_hash = auth_service.hash_password(body.new_password)
+    auth_service.revoke_all_sessions(db, user.id)
+    session = auth_service.issue_session(db, user)
+    auth_service.clear_failures(email_key, f"email:{email}")
+    logger.info("password_reset_done")
+    return session

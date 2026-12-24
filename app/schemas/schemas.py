@@ -78,6 +78,8 @@ class InvitePartnerResponse(CamelCaseModel):
     message: str
     group_id: Optional[UUID] = None
     invite_url: Optional[str] = None
+    # sending, waiting_for_confirmation, sent, limit (too many today) or not_sent (email is off)
+    email_status: Optional[str] = None
 
 
 # ============================================================================

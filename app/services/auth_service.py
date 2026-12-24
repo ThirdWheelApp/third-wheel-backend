@@ -4,6 +4,9 @@ Password accounts and sessions.
 Passwords are hashed with scrypt (Python's standard library). A session is a
 short-lived access token (JWT, see app/utils/auth.py) plus a refresh token
 that is stored only as a SHA-256 hash and replaced on every use.
+
+A forgotten password is replaced with a 6-digit code sent by email
+(app/services/mail.py); only an HMAC of the code is stored.
 """
 
 from __future__ import annotations
@@ -21,8 +24,9 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session as DBSession
 
 from app.config.settings import settings
-from app.db.models import AuthRefreshToken, User
-from app.utils.auth import create_access_token
+from app.db.models import AuthRefreshToken, PasswordResetCode, User
+from app.services import mail
+from app.utils.auth import create_access_token, signing_key
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -260,3 +264,60 @@ def record_failure(*keys: str) -> None:
 def clear_failures(*keys: str) -> None:
     for key in keys:
         _failures.pop(key, None)
+
+
+# ---------------------------------------------------------------------------
+# Password reset codes (sent by email)
+# ---------------------------------------------------------------------------
+
+RESET_CODE_MINUTES = 30
+RESET_CODE_MAX_TRIES = 5
+RESET_CODES_PER_DAY = 6
+
+
+def _reset_code_hash(user_id, code: str) -> str:
+    message = f"password-reset:{user_id}:{code}".encode()
+    return hmac.new(signing_key().encode(), message, hashlib.sha256).hexdigest()
+
+
+def start_password_reset(db: DBSession, user: User) -> bool:
+    """
+    Makes a new code for this account and queues the email with it. Earlier codes stop working.
+    Returns False (and sends nothing) when this account already had RESET_CODES_PER_DAY codes today.
+    """
+    now = datetime.utcnow()
+    today = db.query(func.count(PasswordResetCode.id)).filter(
+        PasswordResetCode.user_id == user.id,
+        PasswordResetCode.created_at >= now - timedelta(days=1),
+    ).scalar()
+    if today >= RESET_CODES_PER_DAY:
+        logger.info("password_reset_daily_limit")
+        return False
+    db.query(PasswordResetCode).filter(
+        PasswordResetCode.user_id == user.id, PasswordResetCode.used_at.is_(None)
+    ).update({PasswordResetCode.used_at: now}, synchronize_session=False)
+    code = f"{secrets.randbelow(10 ** 6):06d}"
+    expires_at = now + timedelta(minutes=RESET_CODE_MINUTES)
+    db.add(PasswordResetCode(
+        id=uuid.uuid4(), user_id=user.id, code_hash=_reset_code_hash(user.id, code),
+        attempts=0, created_at=now, expires_at=expires_at,
+    ))
+    mail.queue_password_reset(db, user=user, code=code, expires_at=expires_at)
+    return True
+
+
+def use_password_reset_code(db: DBSession, user: User, code: str) -> bool:
+    """True, and the code is used up, when code is this account's current unexpired code."""
+    now = datetime.utcnow()
+    row = db.query(PasswordResetCode).filter(
+        PasswordResetCode.user_id == user.id,
+        PasswordResetCode.used_at.is_(None),
+        PasswordResetCode.expires_at > now,
+    ).order_by(PasswordResetCode.created_at.desc()).first()
+    if row is None or row.attempts >= RESET_CODE_MAX_TRIES:
+        return False
+    if not (len(code) == 6 and code.isdigit()) or not hmac.compare_digest(row.code_hash, _reset_code_hash(user.id, code)):
+        row.attempts += 1
+        return False
+    row.used_at = now
+    return True

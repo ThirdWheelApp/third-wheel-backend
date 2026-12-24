@@ -50,11 +50,30 @@ class Settings(BaseSettings):
     SUPABASE_URL: Optional[str] = None
     SUPABASE_ANON_KEY: Optional[str] = None
     SUPABASE_SERVICE_ROLE_KEY: Optional[str] = None
-    # Where a partner invitation link points. The app shares the link itself
-    # (no email is sent). Example values:
+    # Where a partner invitation link points. The link is emailed to the partner
+    # (see EMAIL below) and the app can share it too. Example values:
     # - Production web: https://your-frontend-domain.com
     # - Native deep link: thirdwheel://signup
     INVITE_REDIRECT_URL: Optional[str] = None
+
+    # ==========================================
+    # EMAIL (app/services/mail.py): partner invites, "you're connected"
+    # notes and password-reset codes
+    # ==========================================
+    # off: nothing is sent and the app offers to share invite links instead.
+    # capture: each email is written as a JSON file in MAIL_CAPTURE_DIR (tests, QA).
+    # cloudflare: sent through Cloudflare's email service by MAIL_SENDER_COMMAND.
+    MAIL_TRANSPORT: str = "off"
+    # The sending address must be on a domain set up for Cloudflare Email Sending.
+    MAIL_FROM_ADDRESS: Optional[str] = None
+    MAIL_FROM_NAME: str = "Thirdwheel"
+    MAIL_CLOUDFLARE_ACCOUNT_ID: Optional[str] = None
+    # Runs the tw-mail program (send, confirm, confirmed) with the Cloudflare key in its own
+    # environment, so the key never enters this server, e.g. "<credential wrapper> /path/to/tw-mail".
+    MAIL_SENDER_COMMAND: Optional[str] = None
+    MAIL_CAPTURE_DIR: Optional[str] = None
+    # The web app's address, for links in emails.
+    PUBLIC_APP_URL: Optional[str] = None
 
     # ==========================================
     # CONTEXT GRAPH (app/context_graph)

@@ -372,6 +372,7 @@ WARM_UP_MODULES = (
     "app.llm.mock",
     "app.llm.openai_compat",
     "app.services.checkin_service",
+    "app.services.mail",
     "app.services.session_service",
     "app.therapy.engine",
     "app.therapy.gate",
@@ -407,10 +408,14 @@ async def run_after_schema_ready(schema_task: asyncio.Task) -> None:
         logger.warning("Background work not started: database schema initialization did not finish")
         return
     await asyncio.to_thread(warm_up_imports)
+    from app.services.mail import run_mail_loop
+
+    jobs = [run_mail_loop()]  # returns at once when email is off
     if settings.SESSION_SWEEPER_ENABLED:
         from app.therapy.lifecycle import run_sweeper
 
-        await run_sweeper()
+        jobs.append(run_sweeper())
+    await asyncio.gather(*jobs)
 
 
 @asynccontextmanager

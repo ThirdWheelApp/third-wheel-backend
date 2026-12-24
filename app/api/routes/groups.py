@@ -10,6 +10,7 @@ from app.db.database import get_db
 from app.db.models import Group, User
 from app.schemas.schemas import GroupAcceptInviteRequest, GroupCreate, GroupResponse
 from app.services.invitation_service import accept_pending_relationship_invite, normalize_email
+from app.services import mail
 from app.utils.auth import get_current_user
 from app.utils.logger import get_logger
 from typing import List
@@ -153,6 +154,13 @@ async def accept_invite(
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Current user not found")
 
+    # Invites waiting for this person, so a newly made connection can be told apart from one
+    # that already existed (only a new one emails both partners).
+    waiting = {
+        row[0] for row in db.query(Group.id).filter(
+            Group.partner2_email == normalize_email(user.email), Group.status == "pending"
+        ).all()
+    }
     try:
         group = accept_pending_relationship_invite(
             db,
@@ -162,10 +170,35 @@ async def accept_invite(
         )
         db.commit()
         db.refresh(group)
-        return group
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+
+    if group.id in waiting and group.status == "active" and group.partner2_id == user.id:
+        inviter = db.get(User, group.partner1_id)
+        if inviter is not None:
+            mail.queue_partner_connected(db, group=group, inviter=inviter, invitee=user)
+            db.commit()
+            db.refresh(group)
+            mail.wake()
+    return group
+
+
+@router.get("/invite-emails")
+async def invite_emails(
+    current_user_id: str = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    How the emails for this person's pending partner invites are doing: sending,
+    waiting_for_confirmation (Cloudflare asked the partner to confirm their address first),
+    sent, failed or expired.
+    """
+    try:
+        user_uuid = uuid.UUID(current_user_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid user ID format")
+    return {"invites": mail.invite_email_statuses(db, user_uuid)}
 
 
 @router.get("/user/{user_id}", response_model=List[GroupResponse])

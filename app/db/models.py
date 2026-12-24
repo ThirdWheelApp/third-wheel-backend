@@ -19,6 +19,8 @@ Database Schema Overview:
 - llm_calls: LLM API call logging
 - context_entities / context_facts / context_links / context_episodes:
   each person's context graph (and each couple's shared one)
+- email_outbox: emails waiting to be sent, and the record of sent ones
+- password_reset_codes: emailed codes for choosing a new password
 """
 
 from sqlalchemy import (
@@ -56,6 +58,66 @@ class User(Base):
     # Note: These are for ORM convenience, not actual foreign keys
     created_sessions = relationship("Session", foreign_keys="[Session.created_by]", back_populates="creator")
     check_ins = relationship("CheckIn", foreign_keys="[CheckIn.assigned_to]", back_populates="assigned_user")
+
+
+class PasswordResetCode(Base):
+    """
+    A 6-digit code emailed for choosing a new password (app/services/auth_service.py). Only an
+    HMAC of the code is stored, keyed with the server's signing key, so the table alone can't be
+    used to work codes out. A code works for 30 minutes, once, with at most 5 wrong tries.
+    """
+    __tablename__ = "password_reset_codes"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE", onupdate="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    code_hash = Column(String(64), nullable=False)
+    attempts = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    used_at = Column(DateTime, nullable=True)
+
+
+class EmailOutbox(Base):
+    """
+    An email waiting to be sent, or the record of one (app/services/mail.py). Bodies are wiped
+    once it is sent, fails or expires, so only the status stays (the app shows invite status).
+    Emails never contain anything said in a session.
+
+    status: queued, awaiting_confirmation (Cloudflare's free plan delivers only to addresses that
+    confirmed themselves once; the person has been sent a confirmation link), sent, failed, expired.
+    """
+    __tablename__ = "email_outbox"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    # The account whose action made it (the inviter, the person resetting a password): deleting
+    # that account deletes these rows.
+    user_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE", onupdate="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    group_id = Column(UUID(as_uuid=True), ForeignKey("groups.id", ondelete="CASCADE"), nullable=True, index=True)
+    kind = Column(String(40), nullable=False)  # partner_invite, partner_connected, password_reset
+    to_email = Column(String(255), nullable=False, index=True)
+    subject = Column(String(300), nullable=False)
+    text_body = Column(Text, nullable=True)
+    html_body = Column(Text, nullable=True)
+    status = Column(String(30), nullable=False, default="queued", index=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    last_error = Column(String(160), nullable=True)  # Cloudflare's error code and message, never content
+    message_id = Column(String(200), nullable=True)
+    confirmation_requested_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    next_attempt_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    expires_at = Column(DateTime, nullable=False)
+    sent_at = Column(DateTime, nullable=True)
 
 
 class AuthRefreshToken(Base):

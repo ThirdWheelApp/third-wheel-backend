@@ -13,6 +13,7 @@ from app.utils.auth import get_current_user, get_current_user_optional
 from app.utils.logger import get_logger
 from app.config.settings import settings
 from app.services.invitation_service import create_or_reuse_pending_relationship, normalize_email
+from app.services import mail
 import uuid
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
@@ -398,18 +399,18 @@ async def invite_partner(
     db: Session = Depends(get_db)
 ):
     """
-    Prepare a partner invitation and return its link.
+    Prepare a partner invitation, email its link to the partner, and return the link.
 
-    No email is sent: the app shares the link (Messages, email, anything).
+    The email goes out in the background (app/services/mail.py); emailStatus says what
+    the app should tell the inviter. The app can share the link too (Messages, anything).
     Opening it starts sign-up in invite mode for the partner.
 
     Authentication is optional:
     - If authenticated: Uses current_user_id from token
     - If not authenticated: Uses inviter_user_id from request body (for onboarding flow)
     """
-    logger.info(f"Partner invitation request: partner_email={invite_data.partner_email}, "
-                f"authenticated_user={current_user_id}, "
-                f"inviter_user_id_from_body={invite_data.inviter_user_id}")
+    # No addresses in the logs.
+    logger.info("partner_invite_request authenticated=%s", bool(current_user_id))
 
     # Determine the inviter user ID
     # Priority: authenticated user > body parameter
@@ -505,11 +506,31 @@ async def invite_partner(
         )
         logger.info("partner_invite_link_ready")
 
+        # The emailed link always starts at this server's own address (INVITE_REDIRECT_URL), never at
+        # one the app sent: otherwise anyone could get Thirdwheel to email a link to another site.
+        email_link = None
+        trusted_base = (settings.INVITE_REDIRECT_URL or "").strip()
+        if trusted_base.lower().startswith(("https://", "http://")):
+            email_link = _build_canonical_invite_redirect(
+                base_redirect=trusted_base,
+                invited_email=str(invite_data.partner_email),
+                inviter_email=inviter_email,
+                inviter_name=inviter_name,
+                inviter_id=inviter_id,
+                group_id=str(group.id),
+                relationship_type=group.relationship_type,
+                is_long_distance=group.is_long_distance,
+            )
+        email_status = mail.queue_partner_invite(db, group=group, inviter=inviter, invite_url=email_link)
+        db.commit()
+        mail.wake()
+
         return InvitePartnerResponse(
             success=True,
-            message="Invitation link ready to share",
+            message="Invitation ready",
             group_id=group.id,
             invite_url=redirect_to,
+            email_status=email_status,
         )
 
     except HTTPException:
