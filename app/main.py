@@ -23,6 +23,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import asyncio
+import importlib
 import json
 import logging
 import os
@@ -356,6 +357,62 @@ def initialize_database_schema():
         })
 
 
+# Modules that conversation code imports inside functions (mostly to avoid import cycles). Read from the
+# external drive on first use, they held up the first conversation after a restart by about 11 seconds, so
+# they are imported once in the background as soon as the database is ready. tests/test_startup.py checks
+# that the list covers every such import.
+WARM_UP_MODULES = (
+    "app.context_graph.consolidate",
+    "app.context_graph.forget",
+    "app.context_graph.service",
+    "app.context_graph.store",
+    "app.db.database",
+    "app.db.models",
+    "app.llm",
+    "app.llm.mock",
+    "app.llm.openai_compat",
+    "app.services.checkin_service",
+    "app.services.session_service",
+    "app.therapy.engine",
+    "app.therapy.gate",
+    "app.therapy.lifecycle",
+    "app.therapy.memory",
+    "app.therapy.prompts",
+    "app.therapy.runtime",
+    "app.therapy.safety",
+    "app.therapy.summaries",
+    "app.utils.auth",
+)
+
+
+def warm_up_imports() -> None:
+    """Import WARM_UP_MODULES (in a thread: never on the event loop)."""
+    started = time.monotonic()
+    for name in WARM_UP_MODULES:
+        try:
+            importlib.import_module(name)
+        except Exception:  # noqa: BLE001 - the conversation imports it again and reports a real failure
+            logger.warning("warm_up_import_failed module=%s", name, exc_info=True)
+    logger.info("warm_up_imports_done seconds=%.1f", time.monotonic() - started)
+
+
+async def run_after_schema_ready(schema_task: asyncio.Task) -> None:
+    """
+    Background work that needs the tables: it waits for schema creation to finish. On a new database
+    that can take minutes, and the sweeper's first query used to fail with 'relation "sessions" does
+    not exist'.
+    """
+    await asyncio.shield(schema_task)  # shielded: cancelling this at shutdown leaves the schema task alone
+    if schema_startup_status["status"] != "ready":
+        logger.warning("Background work not started: database schema initialization did not finish")
+        return
+    await asyncio.to_thread(warm_up_imports)
+    if settings.SESSION_SWEEPER_ENABLED:
+        from app.therapy.lifecycle import run_sweeper
+
+        await run_sweeper()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
@@ -379,17 +436,12 @@ async def lifespan(app: FastAPI):
             f"{settings.STARTUP_DB_INIT_WAIT_SECONDS}s; continuing startup"
         )
 
-    sweeper_task = None
-    if settings.SESSION_SWEEPER_ENABLED:
-        from app.therapy.lifecycle import run_sweeper
-
-        sweeper_task = asyncio.create_task(run_sweeper())
+    background_task = asyncio.create_task(run_after_schema_ready(schema_task))
 
     try:
         yield
     finally:
-        if sweeper_task:
-            sweeper_task.cancel()
+        background_task.cancel()
         if not schema_task.done():
             logger.warning("Database schema initialization still running during shutdown")
 
