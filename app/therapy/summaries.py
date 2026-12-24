@@ -105,11 +105,25 @@ def _merge_relationship(previous: Dict[str, Any], new_profile: Dict[str, Any]) -
     return updated
 
 
+def session_deleted(db: DBSession, session_id: uuid.UUID) -> bool:
+    """
+    Whether the session no longer exists: deleting an account deletes its sessions, sometimes while
+    their recap is being written. The database then refuses every write for them (all memory rows
+    reference the account or the session), so the caller stops. Roll back a failed transaction first.
+    False when the database can't answer.
+    """
+    try:
+        return db.query(SessionModel.id).filter(SessionModel.id == session_id).first() is None
+    except Exception:  # noqa: BLE001
+        return False
+
+
 async def _update_context_graph(db: DBSession, session: SessionModel) -> None:
     """Finish the session's graph extraction before the recap is written. Never raises."""
     from app.context_graph import service as context_graph
     from app.context_graph import store as graph_store
 
+    session_id = session.id  # read now: after a failed write the row can't be loaded again
     try:
         if session.type == "joint" and (session.current_context or {}).get("ended_reason") == "safety":
             # Nothing from a session that ended for safety goes into shared memory.
@@ -123,29 +137,39 @@ async def _update_context_graph(db: DBSession, session: SessionModel) -> None:
 
             await consolidate_session(db, session.participants[0], session.id)
     except Exception:  # noqa: BLE001
-        logger.exception("context_graph_final_extraction_failed session=%s", session.id)
         db.rollback()
+        if session_deleted(db, session_id):
+            return  # deleted meanwhile; summarize_session reports it
+        logger.exception("context_graph_final_extraction_failed session=%s", session_id)
 
 
 async def summarize_session(db: DBSession, session: SessionModel) -> Dict[str, Any]:
-    """Create the recap and memory updates for an ended session. Never raises."""
-    if db.query(SessionSummary).filter(SessionSummary.session_id == session.id).first():
+    """
+    Create the recap and memory updates for an ended session. Never raises.
+    {"status": "deleted"} if the session was deleted meanwhile: then nothing was written.
+    """
+    session_id = session.id
+    if db.query(SessionSummary).filter(SessionSummary.session_id == session_id).first():
         return {"status": "exists"}
-    lines = engine.load_lines(db, session.id)
+    lines = engine.load_lines(db, session_id)
     if not any(line.is_human for line in lines):
         return {"status": "empty"}
     await _update_context_graph(db, session)
     try:
+        if session_deleted(db, session_id):
+            return {"status": "deleted"}  # before the recap's model call
         if session.type == "joint":
             return await _summarize_joint(db, session, lines)
         return await _summarize_private(db, session, lines)
     except LLMError as exc:
-        logger.warning("session_summary_failed session=%s reason=%s", session.id, type(exc).__name__)
+        logger.warning("session_summary_failed session=%s reason=%s", session_id, type(exc).__name__)
         db.rollback()
         return {"status": "failed"}
     except Exception:  # noqa: BLE001
-        logger.exception("session_summary_crashed session=%s", session.id)
         db.rollback()
+        if session_deleted(db, session_id):
+            return {"status": "deleted"}
+        logger.exception("session_summary_crashed session=%s", session_id)
         return {"status": "failed"}
 
 

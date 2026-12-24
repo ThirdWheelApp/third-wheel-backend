@@ -191,7 +191,16 @@ async def extract_session_by_id(session_id: str, *, final: bool = False) -> None
                     session.type, len(results), sum(r.added for r in results), sum(r.confirmed for r in results),
                 )
     except Exception:  # noqa: BLE001 - memory must never break the conversation
-        logger.exception("context_graph_extract_crashed")
+        try:
+            with SessionLocal() as db:
+                deleted = db.get(SessionModel, uuid.UUID(str(session_id))) is None
+        except Exception:  # noqa: BLE001
+            deleted = False
+        if deleted:
+            # Deleted with its account while the model was answering; the database refused the writes.
+            logger.info("context_graph_extract_stopped session=%s reason=session_deleted", session_id)
+        else:
+            logger.exception("context_graph_extract_crashed")
 
 
 # ---------------------------------------------------------------------------

@@ -39,6 +39,8 @@ async def process_session_end_background(session_id: str) -> None:
     db = SessionLocal()
     try:
         result = await SessionService(db).process_ended_session(session_id)
+        if result.get("status") == "deleted":
+            return  # deleted with its account meanwhile; nobody to tell
         logger.info(f"Background session end processing completed: status={result.get('status')}")
         await manager.broadcast(
             session_id,

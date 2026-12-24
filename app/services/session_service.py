@@ -256,7 +256,7 @@ class SessionService:
         ).first()
 
         if not session:
-            raise ValueError(f"Session {session_id} not found")
+            return self._deleted_meanwhile(session_id)
 
         if session.status in {'concluded', 'pending_actions'}:
             return {
@@ -275,6 +275,8 @@ class SessionService:
         session = self.db.query(SessionModel).filter(
             SessionModel.id == uuid.UUID(session_id)
         ).first()
+        if result.get("status") == "deleted" or session is None:
+            return self._deleted_meanwhile(session_id)
         session.status = 'pending_actions' if summaries.has_undecided_tasks(self.db, session) else 'concluded'
         if result.get("status") == "failed":
             # Leave a marker so the background sweeper retries the recap later
@@ -283,7 +285,13 @@ class SessionService:
             context["summary_attempts"] = int(context.get("summary_attempts") or 0) + 1
             context["summary_last_attempt"] = datetime.utcnow().isoformat()
             session.current_context = context
-        self.db.commit()
+        try:
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            if summaries.session_deleted(self.db, uuid.UUID(session_id)):
+                return self._deleted_meanwhile(session_id)
+            raise
 
         try:
             self.notes_service.create_summary_note(
@@ -303,6 +311,16 @@ class SessionService:
             'status': session.status,
             'ended_at': session.ended_at.isoformat() if session.ended_at else None,
             'summary_status': result.get("status"),
+            'post_processing_required': False
+        }
+
+    def _deleted_meanwhile(self, session_id: str) -> Dict:
+        """The session was deleted (with its account) before processing finished: nothing was written."""
+        logger.info("session_end_processing_stopped session=%s reason=session_deleted", session_id)
+        return {
+            'session_id': session_id,
+            'status': 'deleted',
+            'ended_at': None,
             'post_processing_required': False
         }
 

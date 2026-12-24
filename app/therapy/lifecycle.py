@@ -118,8 +118,14 @@ async def sweep_once() -> int:
         db = SessionLocal()
         try:
             session = db.get(SessionModel, uuid.UUID(session_id))
-            result = await summaries.summarize_session(db, session)
-            session = db.get(SessionModel, session.id)
+            result = await summaries.summarize_session(db, session) if session else {"status": "deleted"}
+            if result.get("status") == "deleted":
+                logger.info("summary_retry_stopped session=%s reason=session_deleted", session_id)
+                continue
+            session = db.get(SessionModel, uuid.UUID(session_id))
+            if session is None:
+                logger.info("summary_retry_stopped session=%s reason=session_deleted", session_id)
+                continue
             context = dict(session.current_context or {})
             if result.get("status") == "failed":
                 context["summary_attempts"] = int(context.get("summary_attempts") or 0) + 1

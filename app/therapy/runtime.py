@@ -1266,7 +1266,7 @@ class SessionRuntime:
         try:
             result = await SessionService(db).process_ended_session(self.session_id)
             status = (result or {}).get("status")
-            if status:
+            if status and status != "deleted":
                 await manager.broadcast(self.session_id, {
                     "type": "sessionStatus", "sessionId": self.session_id, "status": status,
                 })
