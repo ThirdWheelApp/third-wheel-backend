@@ -31,6 +31,7 @@ import time
 
 from app.config.settings import settings
 from app.db.database import engine, Base
+from app.llm import client as llm_client
 from app.api.routes import users, sessions, checkins, websocket, groups, notifications, tasks
 from app.api.routes import auth as auth_routes
 from app.api.routes import context_graph as context_graph_routes
@@ -610,7 +611,7 @@ async def health_check():
         "status": "healthy" if schema_status != "failed" else "unhealthy",
         "database": database_status,
         "schema_init": schema_startup_status,
-        "llm_service": "configured" if settings.DEMO_MODE or settings.ANTHROPIC_API_KEY else "missing_api_key",
+        "llm_service": "configured" if llm_client.is_configured() else "missing_api_key",
     }
     if schema_status == "failed":
         return JSONResponse(status_code=503, content=convert_keys_to_camel(body))

@@ -218,6 +218,16 @@ def _openai_compatible() -> bool:
     return (settings.LLM_PROVIDER or "").strip().lower() in {"openai_compatible", "openai-compatible", "openai"}
 
 
+def is_configured() -> bool:
+    """Check the selected provider without making a model request."""
+    if settings.DEMO_MODE:
+        return True
+    if _openai_compatible():
+        return bool((settings.OPENAI_COMPAT_BASE_URL or "").strip()
+                    and (settings.OPENAI_COMPAT_API_KEY or "").strip())
+    return bool((settings.ANTHROPIC_API_KEY or "").strip())
+
+
 async def _compat_complete(
     *, purpose: str, system: Any, messages: List[Dict[str, Any]], max_tokens: int,
     timeout: float, max_retries: int, schema: Optional[Dict[str, Any]] = None,
